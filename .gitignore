@@ -1,0 +1,14 @@
+# Secrets & local runtime config (NEVER commit)
+.env
+keys.env
+prompt.txt
+*.env
+!*.env.example
+
+# Runtime state, logs, caches, packs
+.run/
+.cache/
+pack-*.txt
+out-*.txt
+*.log
+node_modules/

@@ -1,0 +1,15 @@
+{
+  "name": "discord-gemini-gateway",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Zero-dependency Node.js Discord-to-Gemini v1beta conversational gateway with structured actions, inline vision, and quota-aware routing.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/bot.mjs",
+    "verify": "node test/verify.mjs",
+    "ctl": "node src/ctl.mjs"
+  }
+}

@@ -1,0 +1,1 @@
+Write your persona prompt here. This file is sent verbatim as Gemini's systemInstruction with no hidden behavioral rules appended.
