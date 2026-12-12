@@ -1,7 +1,7 @@
 # STATE.md — discord-gemini-gateway
-Active Phase: Phase 1 — Bootstrap & Build Standalone v2 Discord-Gemini Gateway Repo
-Next: Implement zero-dependency `src/` modules (isolated user-account transport, structured JSON Gemini `v1beta` router, inline vision, debounced context, emoji validator, CLI control) and run offline + live E2E verification on-device.
-Stop When: Standalone private repo is bootstrapped, core v2 Discord-Gemini gateway passes offline + live E2E verification on-device, committed/pushed to `dev` and `main`, and packed.
+Active Phase: Phase 2 — Live Chat Tuning, All-Chat Soak & Optional Official Bot Transport
+Next: Run live Discord chat soak (tune debounce/ambient cooldowns, verify `DISCORD_TRIGGER_MODE=all` vs `mention_or_reply` behavior, multi-key rotation, and real guild image/emoji handling), plus optional `~/bin/gw` symlink or Official Bot transport (`src/transport/bot/`) if preparing for public release.
+Stop When: Live Discord chat soak passes with tuned defaults, any real-world edge cases are fixed and covered in `test/verify.mjs`, changes are merged `dev` -> `main`, and packed.
 
 ## Setup, Targets & Pins
 - **Repo & Branches:** `~/discord-gemini-gateway` (`dev` working, `main` release) = `https://github.com/cozmicat123/discord-gemini-gateway` (private)
@@ -11,18 +11,25 @@ Stop When: Standalone private repo is bootstrapped, core v2 Discord-Gemini gatew
 
 ## Architecture (Locked v2)
 - **Zero-dep Node.js ESM (`>=22`):** Native `fetch`, `WebSocket`, `node:zlib`; zero npm packages.
-- **Isolated Discord Transport (`src/transport/`):** User-account transport (`src/transport/user/`, Aegires-matched) behind a clean transport boundary so Official Bot mode can be plugged in before public release.
+- **Isolated Discord Transport (`src/transport/`):** User-account transport (`src/transport/user/`, Aegires-matched) behind `createTransport(cfg)` so Official Bot mode can be plugged in before public release.
 - **Pure Persona + Structured Actions:** `prompt.txt` goes verbatim into `systemInstruction` (zero hidden HR/length/anti-AI rules). Single-turn `responseJsonSchema` JSON (`decision: reply|react|reply_and_react|silent`, `target_message_id`, `reply_text`, `emoji`) with deterministic server emoji validation and inline PNG/JPEG/WebP vision.
-- **Debounce + Quota-Aware Router:** Short human debounce merging rapid bursts, multi-user + reply-chain context, cheap local cooldown gates; `gemini-3.5-flash-lite` / `gemini-3.1-flash-lite` fast tier, `gemini-3.6-flash` heavy tier with Pacific-midnight daily-429 parking + multi-key rotation (avoid `gemini-3.8-flash` and omit `temperature` on 3.6+).
+- **Debounce + Quota-Aware Router:** Short human debounce merging rapid bursts, multi-user + reply-chain context, cheap local cooldown gates; `gemini-3.5-flash-lite` / `gemini-3.1-flash-lite` fast tier, `gemini-3.6-flash` heavy tier with Pacific-midnight daily-429 parking + multi-key rotation (avoid `gemini-3.8-flash`, omit `temperature` on 3.6+).
 
 ## File Map (compact)
-- `AGENTS.md`, `STATE.md`, `pack.sh`, `run.sh`: Agent workflow and handoff pack scripts.
-- `reference/aegires-api/`: Discord protocol reference (`ApiClient`, `GatewayClient`, `GatewayZlibStream`).
-- `src/`, `test/`, `gwctl.sh`: Standalone v2 gateway implementation, tests, and CLI control (building in Phase 1).
+- `src/bot.mjs`, `src/config.mjs`, `src/context.mjs`, `src/debounce.mjs`, `src/emoji.mjs`, `src/vision.mjs`, `src/ctl.mjs`: Core gateway, context, vision, emoji validator, daemon manager.
+- `src/transport/` (`index.mjs`, `user/{index,api,gateway,zlib_stream,super_properties}.mjs`): Isolated Discord transport boundary.
+- `src/gemini/` (`schema.mjs`, `router.mjs`): Structured JSON action schema + quota-aware multi-key router.
+- `gwctl.sh`, `test/verify.mjs`, `README.md`: CLI (`start|stop|restart|status|logs|key|verify`), offline test suite, docs.
+- `AGENTS.md`, `STATE.md`, `pack.sh`, `run.sh`, `reference/aegires-api/`: Agent workflow kit + Discord protocol ref.
 
 ## Verified Facts
-- **Live Gemini `v1beta` Probe (`2026-12-12`, `gemini-3.5-flash-lite`, `safety=OFF`):** `responseJsonSchema` + inline 32x32 PNG vision returned valid structured JSON identifying `"red"` in `2561ms` (`1127` prompt tok, `51` out tok).
-- **Local gitignored config (migrated `chmod 600`):** `.env`, `keys.env`, `prompt.txt`.
+- **Offline Suite (`npm run verify`, 2026-12-12):** 9/9 passing (config, `EmojiValidator`, inline vision, reply-chain context, debouncer, pure-persona schema, Pacific-midnight 429 + multi-key router, `GatewayZlibStream`, offline gateway E2E).
+- **Live E2E (`2026-12-12`, `gemini-3.5-flash-lite`, `safety=OFF`):** Direct reply (`758ms`), ambient `silent` (`668ms`), inline blue-PNG vision (`3288ms`), and live Discord Gateway `DRY_RUN` daemon smoke (`READY` + channel bootstrap + clean stop).
+- **Local gitignored config (`chmod 600`):** `.env`, `keys.env` (`default` key), `prompt.txt` (`348B`). Note: migrated `.env` currently has `DISCORD_TRIGGER_MODE=mention_or_reply`.
+
+## Milestones & Open Items
+- [x] Phase 1: Bootstrapped `cozmicat123/discord-gemini-gateway`, built zero-dep v2 gateway + CLI, passed 9/9 offline + live Gemini/Discord E2E verification, merged `dev` -> `main`.
+- [ ] Phase 2: Live chat soak/tuning (`all` vs `mention_or_reply`, real image/emoji turns) and optional Official Bot transport.
 
 ## Log
-- 2026-12-12: Created fresh private standalone repo `cozmicat123/discord-gemini-gateway` and bootstrapped `agent-kit`, `reference/aegires-api/`, and gitignored local runtime configs.
+- 2026-12-12: Bootstrapped fresh private repo `cozmicat123/discord-gemini-gateway` (`343af26`), implemented v2 gateway, passed 9/9 offline tests + live Gemini/Discord E2E, merged to `main`, and packed.
