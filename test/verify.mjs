@@ -501,4 +501,17 @@ await test("DiscordGeminiGateway offline E2E: debounce -> reply_and_react + sile
   assert.equal(sentMessages[0].opts.replyToMessageId, "m10");
 });
 
+await test("Phase 2 tuning: schema includes sparse reaction & ambient silence guidance", () => {
+  const contents = buildTurnContents({
+    snapshot: { historyLines: [], newLines: ["[id=m1] alice: hey"], validTargetIds: ["m1"], defaultTargetId: "m1" },
+    channelName: "general",
+    selfHandle: "bot",
+    triggerKind: "ambient",
+    reactionsEnabled: true,
+  });
+  const text = contents[0].parts[0].text;
+  assert.ok(text.includes("Reactions are optional and sparse"));
+  assert.ok(text.includes("Ambient turn: choose"));
+});
+
 console.log(`ALL_OFFLINE_TESTS_PASSED (${passed})`);

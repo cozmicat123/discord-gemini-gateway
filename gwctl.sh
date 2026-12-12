@@ -5,6 +5,7 @@ SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 REPO_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 CTL_MJS="$REPO_DIR/src/ctl.mjs"
 KEYS_FILE="$REPO_DIR/keys.env"
+PROMPT_FILE="$REPO_DIR/prompt.txt"
 RUN_DIR="$REPO_DIR/.run"
 WAKELOCK_MARKER="$RUN_DIR/gateway.wakelock"
 
@@ -176,16 +177,60 @@ cmd_key() {
   esac
 }
 
+cmd_prompt() {
+  local sub="${1:-show}"
+  shift || true
+  case "$sub" in
+    show)
+      if [ ! -f "$PROMPT_FILE" ]; then
+        echo "No prompt.txt yet. Run: $(basename "$0") prompt edit"
+        return 0
+      fi
+      cat "$PROMPT_FILE"
+      ;;
+    edit)
+      touch "$PROMPT_FILE"
+      chmod 600 "$PROMPT_FILE"
+      local ed="${EDITOR:-nano}"
+      if ! command -v "$ed" >/dev/null 2>&1; then ed="vi"; fi
+      "$ed" "$PROMPT_FILE"
+      chmod 600 "$PROMPT_FILE"
+      echo "Updated prompt.txt ($(wc -c < "$PROMPT_FILE") bytes). Restarting if running..."
+      if [ -f "$RUN_DIR/gateway.pid" ]; then cmd_restart; fi
+      ;;
+    set)
+      local text="$*"
+      if [ -z "$text" ] && [ ! -t 0 ]; then
+        text="$(cat)"
+      fi
+      if [ -z "$text" ]; then
+        echo "Usage: $(basename "$0") prompt set <new prompt text>" >&2
+        return 2
+      fi
+      umask 077
+      printf '%s\n' "$text" > "$PROMPT_FILE"
+      chmod 600 "$PROMPT_FILE"
+      echo "Saved prompt.txt ($(wc -c < "$PROMPT_FILE") bytes). Restarting if running..."
+      if [ -f "$RUN_DIR/gateway.pid" ]; then cmd_restart; fi
+      ;;
+    *)
+      echo "Usage: $(basename "$0") prompt {show|edit|set <text>}" >&2
+      return 2
+      ;;
+  esac
+}
+
 case "${1:-}" in
   start)   cmd_start ;;
   stop)    cmd_stop ;;
   restart) cmd_restart ;;
   status)  node "$CTL_MJS" status ;;
   logs)    node "$CTL_MJS" logs "${2:-40}" ;;
+  prompt)  shift; cmd_prompt "$@" ;;
   key)     shift; cmd_key "$@" ;;
   verify)  node "$REPO_DIR/test/verify.mjs" ;;
   *)
-    echo "Usage: $(basename "$0") {start|stop|restart|status|logs [N]|key <list|use|add|rm>|verify}"
+    echo "Usage: $(basename "$0") {start|stop|restart|status|logs [N]|prompt <show|edit|set>|key <list|use|add|rm>|verify}"
     exit 2
     ;;
 esac

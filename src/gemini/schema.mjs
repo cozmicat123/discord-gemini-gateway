@@ -47,10 +47,17 @@ export function buildTurnContents({
   const allowedDecisions = reactionsEnabled
     ? "reply, react, reply_and_react, or silent"
     : "reply or silent";
-  const footer = [
+  const footerLines = [
     `Valid target_message_id values: ${snapshot.validTargetIds.join(", ") || snapshot.defaultTargetId}`,
     `Respond with JSON matching the schema: decision (${allowedDecisions}), target_message_id, reply_text (empty string if not replying), emoji (single Unicode emoji or :server_emoji_name:, empty string if not reacting).`,
-  ].join("\n");
+  ];
+  if (reactionsEnabled) {
+    footerLines.push("Reactions are optional and sparse: use decision \"reply\" with emoji \"\" for ordinary replies; only use \"react\" or \"reply_and_react\" when an emoji genuinely fits the message (never pick a random server emoji).");
+  }
+  if (triggerKind === "ambient") {
+    footerLines.push("Ambient turn: choose \"silent\" unless jumping in genuinely fits the conversation.");
+  }
+  const footer = footerLines.join("\n");
   sections.push(footer);
 
   const parts = [{ text: sections.join("\n\n") }];

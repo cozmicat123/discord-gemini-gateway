@@ -190,14 +190,14 @@ export function loadConfig({
       "wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream"
     ),
     debounce: {
-      ms: Math.max(0, getInt(env, "DEBOUNCE_MS", 1800)),
-      directMs: Math.max(0, getInt(env, "DEBOUNCE_DIRECT_MS", 800)),
-      maxMs: Math.max(200, getInt(env, "DEBOUNCE_MAX_MS", 5000)),
+      ms: Math.max(0, getInt(env, "DEBOUNCE_MS", 2200)),
+      directMs: Math.max(0, getInt(env, "DEBOUNCE_DIRECT_MS", 1400)),
+      maxMs: Math.max(200, getInt(env, "DEBOUNCE_MAX_MS", 6000)),
     },
     rate: {
       channelCooldownMs: Math.max(0, getInt(env, "COOLDOWN_CHANNEL_MS", 2000)),
       userCooldownMs: Math.max(0, getInt(env, "COOLDOWN_USER_MS", 2500)),
-      ambientCooldownMs: Math.max(0, getInt(env, "AMBIENT_COOLDOWN_MS", 8000)),
+      ambientCooldownMs: Math.max(0, getInt(env, "AMBIENT_COOLDOWN_MS", 15000)),
       maxQueueDepth: Math.max(1, getInt(env, "MAX_QUEUE_DEPTH", 6)),
       maxJobAgeMs: Math.max(5000, getInt(env, "MAX_JOB_AGE_MS", 45000)),
     },
@@ -218,7 +218,7 @@ export function loadConfig({
       enabled: getBool(env, "EMOJIS_ENABLED", true),
       reactionsEnabled: getBool(env, "REACTIONS_ENABLED", true),
       shortlistMax: Math.max(0, getInt(env, "EMOJI_SHORTLIST_MAX", 16)),
-      reactCooldownMs: Math.max(0, getInt(env, "REACT_COOLDOWN_MS", 15000)),
+      reactCooldownMs: Math.max(0, getInt(env, "REACT_COOLDOWN_MS", 45000)),
     },
     gemini: {
       apiBase: getStr(

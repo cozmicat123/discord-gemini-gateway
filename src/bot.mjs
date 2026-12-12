@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { loadConfig, maskSecret } from "./config.mjs";
 import { createTransport, HttpError } from "./transport/index.mjs";
 import {
@@ -55,6 +57,7 @@ export class DiscordGeminiGateway {
     this.lastChannelActionAt = new Map();
     this.lastAmbientEvalAt = new Map();
     this.lastUserReplyAt = new Map();
+    this.quotaFile = cfg.rootDir ? path.join(cfg.rootDir, ".run", "quota.json") : null;
     this.stopping = false;
 
     this._bindTransport();
@@ -138,6 +141,21 @@ export class DiscordGeminiGateway {
     }
 
     this.transport.connect();
+  }
+
+  _writeQuotaState({ exhausted = false, lastError = null, lastModel = null, lastKey = null } = {}) {
+    try {
+      if (!this.quotaFile || !this.router?.getCooldownSummary) return;
+      const dir = path.dirname(this.quotaFile);
+      fs.mkdirSync(dir, { recursive: true });
+      const now = Date.now();
+      const cooldowns = this.router.getCooldownSummary().map((c) => ({
+        ...c,
+        until: now + c.remaining_sec * 1000,
+      }));
+      const payload = { updatedAt: new Date(now).toISOString(), exhausted, lastError, lastModel, lastKey, cooldowns };
+      fs.writeFileSync(this.quotaFile, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    } catch {}
   }
 
   shutdown() {
@@ -337,8 +355,11 @@ export class DiscordGeminiGateway {
     let result;
     try {
       result = await this.router.generateAction({ contents, heavy });
+      this._writeQuotaState({ exhausted: false, lastError: null, lastModel: result.model, lastKey: result.keyName });
     } catch (err) {
-      this.log.warn("Gemini generation failed", { channelId, heavy, err: err.message });
+      const exhausted = /All Gemini routes exhausted|invalid_key|daily_quota/i.test(err.message || "");
+      this._writeQuotaState({ exhausted, lastError: err.message });
+      this.log.warn(exhausted ? "GEMINI_QUOTA_EXHAUSTED (add/switch key: bot key add <name> --use)" : "Gemini generation failed", { channelId, heavy, err: err.message });
       return;
     }
 
@@ -360,9 +381,11 @@ export class DiscordGeminiGateway {
       model: result.model,
       key: result.keyName,
       ms: result.latencyMs,
+      trigger: hasDirect ? "direct" : "ambient",
       heavy,
       images: inlineImages.length,
       decision: action.decision,
+      emoji: action.emoji || undefined,
       target: action.target_message_id,
     });
 

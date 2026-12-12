@@ -11,6 +11,7 @@ const RUN_DIR = path.join(ROOT_DIR, ".run");
 const PID_FILE = path.join(RUN_DIR, "gateway.pid");
 const LOG_FILE = path.join(RUN_DIR, "gateway.log");
 const LOG_PREV_FILE = path.join(RUN_DIR, "gateway.log.1");
+const QUOTA_FILE = path.join(RUN_DIR, "quota.json");
 const BOT_SCRIPT = path.join(__dirname, "bot.mjs");
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 
@@ -131,6 +132,22 @@ async function cmdStatus() {
   const cfg = loadConfig();
   const router = new GeminiRouter(cfg);
   const health = await router.health();
+  let quotaAlert = null;
+  let activeCooldowns = [];
+  try {
+    if (fs.existsSync(QUOTA_FILE)) {
+      const q = JSON.parse(fs.readFileSync(QUOTA_FILE, "utf8"));
+      const now = Date.now();
+      activeCooldowns = (q.cooldowns || [])
+        .filter((c) => Number.isFinite(c.until) && c.until > now)
+        .map((c) => ({ bucket: c.bucket, kind: c.kind, remaining_sec: Math.ceil((c.until - now) / 1000) }));
+      if (q.exhausted) {
+        quotaAlert = `EXHAUSTED (${q.updatedAt}): ${q.lastError || "all routes parked"} -> run: bot key add <name> --use`;
+      } else if (activeCooldowns.some((c) => c.kind === "daily_quota" || c.kind === "invalid_key")) {
+        quotaAlert = `PARTIAL_LIMIT (${activeCooldowns.map((c) => `${c.bucket}:${c.kind}`).join(", ")})`;
+      }
+    }
+  } catch {}
 
   console.log(
     JSON.stringify(
@@ -148,6 +165,8 @@ async function cmdStatus() {
         heavy_models: cfg.gemini.models.heavy,
         persona_chars: cfg.gemini.personaPrompt.length,
         gemini_health: health,
+        quota_alert: quotaAlert,
+        active_cooldowns: activeCooldowns,
       },
       null,
       2
