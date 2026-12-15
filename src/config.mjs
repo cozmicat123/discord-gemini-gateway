@@ -71,6 +71,15 @@ function getList(env, key, defList) {
     .filter(Boolean);
 }
 
+export const SNOWFLAKE_RE = /^\d{15,22}$/;
+
+function getSnowflakeList(env, key) {
+  return getStr(env, key, "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => SNOWFLAKE_RE.test(s));
+}
+
 export function getUserIdFromToken(token) {
   if (!token) return null;
   const raw = token.startsWith("Bot ") ? token.slice(4).trim() : token.trim();
@@ -156,10 +165,9 @@ export function loadConfig({
     throw new Error("DISCORD_TOKEN has 'Bot ' prefix; user transport expects a raw user token.");
   }
 
-  const channels = getStr(env, "DISCORD_CHANNELS", "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => /^\d{15,22}$/.test(s));
+  const channels = getSnowflakeList(env, "DISCORD_CHANNELS");
+  const ownerUserIds = getSnowflakeList(env, "OWNER_USER_IDS");
+  const ownerPrefix = getStr(env, "OWNER_PREFIX", ".").trim();
 
   const triggerMode = getStr(env, "DISCORD_TRIGGER_MODE", "all").toLowerCase();
   if (!["all", "mention_or_reply", "prefix"].includes(triggerMode)) {
@@ -177,6 +185,9 @@ export function loadConfig({
     tokenUserId: getUserIdFromToken(token),
     channels,
     channelSet: new Set(channels),
+    ownerUserIds,
+    ownerUserSet: new Set(ownerUserIds),
+    ownerPrefix,
     triggerMode,
     prefix: getStr(env, "DISCORD_PREFIX", "!ai"),
     allowBots: getBool(env, "DISCORD_ALLOW_BOTS", false),
@@ -217,7 +228,7 @@ export function loadConfig({
     emoji: {
       enabled: getBool(env, "EMOJIS_ENABLED", true),
       reactionsEnabled: getBool(env, "REACTIONS_ENABLED", true),
-      shortlistMax: Math.max(0, getInt(env, "EMOJI_SHORTLIST_MAX", 16)),
+      shortlistMax: Math.max(0, getInt(env, "EMOJI_SHORTLIST_MAX", 48)),
       reactCooldownMs: Math.max(0, getInt(env, "REACT_COOLDOWN_MS", 45000)),
     },
     gemini: {

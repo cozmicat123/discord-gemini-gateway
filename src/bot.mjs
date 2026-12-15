@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { loadConfig, maskSecret } from "./config.mjs";
 import { createTransport, HttpError } from "./transport/index.mjs";
 import {
@@ -8,6 +9,8 @@ import {
   stripEchoedSpeakerPrefix,
 } from "./context.mjs";
 import { EmojiValidator } from "./emoji.mjs";
+import { IgnoreStore } from "./ignore.mjs";
+import { OwnerCommandHandler } from "./owner.mjs";
 import { fetchInlineImages } from "./vision.mjs";
 import { ChannelDebouncer } from "./debounce.mjs";
 import { buildTurnContents, parseStructuredAction } from "./gemini/schema.mjs";
@@ -39,6 +42,10 @@ export class DiscordGeminiGateway {
     this.router = new GeminiRouter(cfg);
     this.context = new ChannelContextStore(cfg.context);
     this.emoji = new EmojiValidator({ reactCooldownMs: cfg.emoji.reactCooldownMs });
+    this.ignoreStore = new IgnoreStore({
+      filePath: cfg.rootDir ? path.join(cfg.rootDir, ".run", "ignored.json") : null,
+    });
+    this.ownerCommands = new OwnerCommandHandler(this);
     this.debouncer = new ChannelDebouncer({
       ms: cfg.debounce.ms,
       directMs: cfg.debounce.directMs,
@@ -58,9 +65,18 @@ export class DiscordGeminiGateway {
     this.lastAmbientEvalAt = new Map();
     this.lastUserReplyAt = new Map();
     this.quotaFile = cfg.rootDir ? path.join(cfg.rootDir, ".run", "quota.json") : null;
+    this.bootstrapped = false;
     this.stopping = false;
 
     this._bindTransport();
+  }
+
+  _isIgnoredUser(userId) {
+    if (!userId) return false;
+    const uid = String(userId);
+    if (this.selfUserId && uid === this.selfUserId) return false;
+    if (this.cfg.ownerUserSet?.has(uid)) return false;
+    return this.ignoreStore.has(uid);
   }
 
   _bindTransport() {
@@ -70,10 +86,14 @@ export class DiscordGeminiGateway {
         type,
         user: this.selfHandle || this.selfUserId,
         channels: this.cfg.channels.length,
+        owners: this.cfg.ownerUserIds?.length || 0,
+        ignored: this.ignoreStore.size(),
       });
-      this._bootstrapChannels().catch((err) => {
-        this.log.warn("Channel bootstrap warning", { err: err.message });
-      });
+      if (type === "READY" || !this.bootstrapped) {
+        this._bootstrapChannels().catch((err) => {
+          this.log.warn("Channel bootstrap warning", { err: err.message });
+        });
+      }
     });
 
     this.transport.on("disconnected", ({ reason, fatal }) => {
@@ -93,6 +113,8 @@ export class DiscordGeminiGateway {
     });
     this.transport.on("reactionAdd", (ev) => {
       if (ev?.channel_id && ev?.message_id && ev?.emoji) {
+        const guildId = ev.guild_id || this.channelMeta.get(ev.channel_id)?.guildId || null;
+        if (guildId) this.emoji.noteReaction(guildId, ev.emoji);
         this.context.updateReaction(ev.channel_id, ev.message_id, ev.emoji, 1);
       }
     });
@@ -125,6 +147,9 @@ export class DiscordGeminiGateway {
       transport: this.cfg.transportMode,
       token: maskSecret(this.cfg.token),
       channels: this.cfg.channels.length,
+      owners: this.cfg.ownerUserIds?.length || 0,
+      ownerPrefix: this.cfg.ownerPrefix || null,
+      ignored: this.ignoreStore.size(),
       triggerMode: this.cfg.triggerMode,
       keys: this.cfg.gemini.apiKeys.map((k) => k.name),
       fastModels: this.cfg.gemini.models.fast,
@@ -158,6 +183,30 @@ export class DiscordGeminiGateway {
     } catch {}
   }
 
+  _recordSentChunks(channelId, sent, fallbackText, replyToId) {
+    const arr = Array.isArray(sent) ? sent : sent ? [sent] : [];
+    for (let i = 0; i < arr.length; i++) {
+      const item = arr[i];
+      if (!item?.id) continue;
+      this.context.record(channelId, {
+        id: item.id,
+        role: "assistant",
+        authorId: this.selfUserId,
+        author: this.selfHandle || "you",
+        text: item.content || (i === 0 ? fallbackText : ""),
+        replyToId: i === 0 ? replyToId : null,
+      });
+    }
+  }
+
+  _pruneRateMaps(now) {
+    if (this.lastUserReplyAt.size <= 128) return;
+    const cutoff = now - Math.max(this.cfg.rate.userCooldownMs * 4, 60_000);
+    for (const [k, ts] of this.lastUserReplyAt.entries()) {
+      if (ts < cutoff) this.lastUserReplyAt.delete(k);
+    }
+  }
+
   shutdown() {
     if (this.stopping) return;
     this.stopping = true;
@@ -167,6 +216,7 @@ export class DiscordGeminiGateway {
   }
 
   async _bootstrapChannels() {
+    this.bootstrapped = true;
     for (const channelId of this.cfg.channels) {
       try {
         const ch = await this.transport.fetchChannel(channelId);
@@ -189,10 +239,17 @@ export class DiscordGeminiGateway {
           if (Array.isArray(history)) {
             const ordered = [...history].reverse();
             for (const m of ordered) {
-              if (guildId) this.emoji.noteMessage(guildId, m.content);
+              if (this._isIgnoredUser(m.author?.id)) continue;
+              if (guildId) {
+                this.emoji.noteMessage(guildId, m.content);
+                for (const r of m.reactions || []) {
+                  if (r?.emoji) this.emoji.noteReaction(guildId, r.emoji);
+                }
+              }
               this.context.recordDiscordMessage(channelId, m, this.selfUserId, {
                 maxMsgChars: this.cfg.context.maxMsgChars,
                 selfHandle: this.selfHandle,
+                isIgnoredUser: (uid) => this._isIgnoredUser(uid),
               });
             }
           }
@@ -216,9 +273,11 @@ export class DiscordGeminiGateway {
   _onMessageUpdate(msg) {
     if (!msg?.channel_id || !this.cfg.channelSet.has(msg.channel_id)) return;
     if (!msg.content && !msg.attachments?.length) return;
+    if (this._isIgnoredUser(msg.author?.id)) return;
     this.context.recordDiscordMessage(msg.channel_id, msg, this.selfUserId, {
       maxMsgChars: this.cfg.context.maxMsgChars,
       selfHandle: this.selfHandle,
+      isIgnoredUser: (uid) => this._isIgnoredUser(uid),
     });
   }
 
@@ -231,11 +290,27 @@ export class DiscordGeminiGateway {
     if (guildId && !this.channelMeta.has(channelId)) {
       this.channelMeta.set(channelId, { guildId, name: channelId });
     }
+
+    // 1. Deterministic Owner Action differentiator (strictly outside AI brain and chat context).
+    if (!(this.selfUserId && msg.author?.id === this.selfUserId)) {
+      const ownerCmd = this.ownerCommands.match(msg);
+      if (ownerCmd) {
+        this.ownerCommands.execute(msg, ownerCmd).catch((err) => {
+          this.log.warn("Owner command execution error", { channelId, err: err.message });
+        });
+        return;
+      }
+    }
+
+    // 2. Skip ignored users completely (neither recorded into AI context nor allowed to trigger).
+    if (this._isIgnoredUser(msg.author?.id)) return;
+
     if (guildId) this.emoji.noteMessage(guildId, msg.content);
 
     const entry = this.context.recordDiscordMessage(channelId, msg, this.selfUserId, {
       maxMsgChars: this.cfg.context.maxMsgChars,
       selfHandle: this.selfHandle,
+      isIgnoredUser: (uid) => this._isIgnoredUser(uid),
     });
     if (!entry) return;
 
@@ -274,7 +349,6 @@ export class DiscordGeminiGateway {
       q = [];
       this.queues.set(channelId, q);
     }
-    // If queue is full, merge into the newest queued job or drop oldest ambient job.
     if (q.length >= this.cfg.rate.maxQueueDepth) {
       const tail = q[q.length - 1];
       tail.messageIds = [...new Set([...tail.messageIds, ...batch.messageIds])];
@@ -310,6 +384,7 @@ export class DiscordGeminiGateway {
   async _processBatch(job) {
     const { channelId, messageIds, hasDirect } = job;
     const now = Date.now();
+    this._pruneRateMaps(now);
 
     if (!hasDirect) {
       const lastAmbient = this.lastAmbientEvalAt.get(channelId) || 0;
@@ -331,9 +406,13 @@ export class DiscordGeminiGateway {
       ? await fetchInlineImages(snapshot.imageCandidates, this.cfg.vision)
       : [];
 
+    const emojiContextText = [
+      ...snapshot.historyLines.slice(-6),
+      ...snapshot.newLines,
+    ].join(" ");
     const shortlist =
       this.cfg.emoji.enabled && meta.guildId
-        ? this.emoji.shortlist(meta.guildId, this.cfg.emoji.shortlistMax)
+        ? this.emoji.shortlist(meta.guildId, this.cfg.emoji.shortlistMax, emojiContextText)
         : [];
 
     const contents = buildTurnContents({
@@ -346,7 +425,6 @@ export class DiscordGeminiGateway {
       inlineImages,
     });
 
-    // Only emit typing indicator on direct triggers (never emit typing for ambient turns that may stay silent).
     if (hasDirect && this.cfg.typing && !this.cfg.dryRun) {
       this.transport.triggerTyping(channelId).catch(() => {});
     }
@@ -359,7 +437,10 @@ export class DiscordGeminiGateway {
     } catch (err) {
       const exhausted = /All Gemini routes exhausted|invalid_key|daily_quota/i.test(err.message || "");
       this._writeQuotaState({ exhausted, lastError: err.message });
-      this.log.warn(exhausted ? "GEMINI_QUOTA_EXHAUSTED (add/switch key: bot key add <name> --use)" : "Gemini generation failed", { channelId, heavy, err: err.message });
+      this.log.warn(
+        exhausted ? "GEMINI_QUOTA_EXHAUSTED (add/switch key: bot key add <name> --use)" : "Gemini generation failed",
+        { channelId, heavy, err: err.message }
+      );
       return;
     }
 
@@ -460,25 +541,16 @@ export class DiscordGeminiGateway {
           replyToMessageId: useReplyRef ? action.target_message_id : null,
           replyToGuildId: meta.guildId,
         });
-        const firstSent = Array.isArray(sent) ? sent[0] : sent;
         this.lastChannelActionAt.set(channelId, Date.now());
         if (targetEntry?.authorId) {
           this.lastUserReplyAt.set(`${channelId}:${targetEntry.authorId}`, Date.now());
         }
-        if (firstSent?.id) {
-          this.context.record(channelId, {
-            id: firstSent.id,
-            role: "assistant",
-            authorId: this.selfUserId,
-            author: this.selfHandle || "you",
-            text,
-            replyToId: useReplyRef ? action.target_message_id : null,
-          });
-        }
+        this._recordSentChunks(channelId, sent, text, useReplyRef ? action.target_message_id : null);
       } catch (err) {
         if (err instanceof HttpError && err.isUnknownMessage && useReplyRef) {
-          await this.transport.sendMessage(channelId, text, { replyToMessageId: null });
+          const fallbackSent = await this.transport.sendMessage(channelId, text, { replyToMessageId: null });
           this.lastChannelActionAt.set(channelId, Date.now());
+          this._recordSentChunks(channelId, fallbackSent, text, null);
         } else {
           this.log.warn("sendMessage failed", { channelId, err: err.message });
         }
@@ -487,7 +559,9 @@ export class DiscordGeminiGateway {
   }
 }
 
-const isMain = import.meta.url === `file://${process.argv[1]}`;
+const isMain =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const cfg = loadConfig();
   const gw = new DiscordGeminiGateway(cfg);

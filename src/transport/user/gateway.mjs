@@ -21,11 +21,11 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 45000;
 const HELLO_TIMEOUT_MS = 15000;
 const MAX_BACKOFF_MS = 30000;
 
+// Matches reference/aegires-api/GatewayClient.java (omits unused GUILD_MESSAGE_TYPING).
 export const DEFAULT_USER_INTENTS =
   (1 << 0) | // GUILDS
   (1 << 9) | // GUILD_MESSAGES
   (1 << 10) | // GUILD_MESSAGE_REACTIONS
-  (1 << 11) | // GUILD_MESSAGE_TYPING
   (1 << 12) | // DIRECT_MESSAGES
   (1 << 13) | // DIRECT_MESSAGE_REACTIONS
   (1 << 15); // MESSAGE_CONTENT
@@ -205,7 +205,7 @@ export class UserDiscordGatewayClient extends EventEmitter {
         this._onDisconnected(`fatal close (${code}${reason ? `: ${reason}` : ""})`, true);
         return;
       }
-      if (code === 4007 || code === 4009) {
+      if (code === 4003 || code === 4007 || code === 4009) {
         this._dropSession();
       } else if (this.resumeUrl && !this.ready) {
         this.resumeFailures++;

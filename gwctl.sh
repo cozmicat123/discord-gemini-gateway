@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 REPO_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 CTL_MJS="$REPO_DIR/src/ctl.mjs"
+ENV_FILE="$REPO_DIR/.env"
 KEYS_FILE="$REPO_DIR/keys.env"
 PROMPT_FILE="$REPO_DIR/prompt.txt"
 RUN_DIR="$REPO_DIR/.run"
@@ -20,6 +21,13 @@ validate_key_name() {
   fi
 }
 
+validate_snowflake() {
+  if [[ ! "${1:-}" =~ ^[0-9]{15,22}$ ]]; then
+    echo "ERROR: expected a numeric Discord ID (15-22 digits)" >&2
+    return 2
+  fi
+}
+
 mask_secret() {
   local s="${1:-}"
   local len="${#s}"
@@ -30,6 +38,34 @@ mask_secret() {
   else
     printf '%s...%s' "${s:0:4}" "${s: -4}"
   fi
+}
+
+# Shared atomic .env updater (chmod 600, preserves all other keys/comments).
+set_env_var() {
+  local key="$1"
+  local val="$2"
+  ENV_KEY="$key" ENV_VAL="$val" ENV_PATH="$ENV_FILE" node --input-type=module -e '
+    import fs from "node:fs";
+    const key = process.env.ENV_KEY;
+    const val = process.env.ENV_VAL ?? "";
+    const file = process.env.ENV_PATH;
+    const re = new RegExp(`^\\s*${key}\\s*=`);
+    let found = false;
+    const lines = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split(/\r?\n/) : [];
+    const next = lines.map((l) => (re.test(l) ? ((found = true), `${key}=${val}`) : l));
+    if (!found) next.push(`${key}=${val}`);
+    const tmp = `${file}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, next.join("\n").replace(/\n*$/, "\n"), { mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, file);
+  '
+}
+
+get_env_var() {
+  local key="$1"
+  if [ ! -f "$ENV_FILE" ]; then return 0; fi
+  awk -F= -v k="$key" '$0 ~ "^[[:space:]]*" k "[[:space:]]*=" { print substr($0, index($0, "=") + 1); exit }' "$ENV_FILE" \
+    | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'"'"']//' -e 's/["'"'"']$//'
 }
 
 acquire_wakelock() {
@@ -68,6 +104,74 @@ cmd_restart() {
   cmd_start
 }
 
+cmd_token() {
+  local tok=""
+  if [ -t 0 ]; then
+    read -r -s -p "Paste Discord user token (hidden): " tok
+    echo ""
+  else
+    IFS= read -r tok || true
+  fi
+  tok="$(printf '%s' "$tok" | tr -d '[:space:]' | sed -e 's/^["'"'"']//' -e 's/["'"'"']$//')"
+  if [ -z "$tok" ] || [[ "$tok" == Bot* ]] || [[ "$tok" != *.* ]]; then
+    echo "ERROR: expected a raw Discord user token (no 'Bot ' prefix)." >&2
+    return 2
+  fi
+  set_env_var "DISCORD_TOKEN" "$tok"
+  echo "Updated DISCORD_TOKEN ($(mask_secret "$tok"), len=${#tok}); other .env settings untouched."
+  if [ -f "$RUN_DIR/gateway.pid" ]; then
+    echo "Restarting gateway to apply new token..."
+    cmd_restart
+  fi
+}
+
+cmd_owner() {
+  local sub="${1:-list}"
+  shift || true
+  local current
+  current="$(get_env_var "OWNER_USER_IDS")"
+
+  case "$sub" in
+    list)
+      if [ -z "$current" ]; then
+        echo "No OWNER_USER_IDS set. Run: $(basename "$0") owner add <your_discord_user_id>"
+      else
+        echo "OWNER_USER_IDS=$current"
+      fi
+      ;;
+    add)
+      local uid="${1:-}"
+      validate_snowflake "$uid"
+      local updated
+      updated="$(CUR="$current" UID_IN="$uid" node --input-type=module -e '
+        const s = new Set((process.env.CUR || "").split(",").map((x) => x.trim()).filter(Boolean));
+        s.add(process.env.UID_IN.trim());
+        console.log([...s].join(","));
+      ')"
+      set_env_var "OWNER_USER_IDS" "$updated"
+      echo "Saved OWNER_USER_IDS ($updated)."
+      if [ -f "$RUN_DIR/gateway.pid" ]; then cmd_restart; fi
+      ;;
+    rm)
+      local uid="${1:-}"
+      validate_snowflake "$uid"
+      local updated
+      updated="$(CUR="$current" UID_IN="$uid" node --input-type=module -e '
+        const s = new Set((process.env.CUR || "").split(",").map((x) => x.trim()).filter(Boolean));
+        s.delete(process.env.UID_IN.trim());
+        console.log([...s].join(","));
+      ')"
+      set_env_var "OWNER_USER_IDS" "$updated"
+      echo "Updated OWNER_USER_IDS (${updated:-<none>})."
+      if [ -f "$RUN_DIR/gateway.pid" ]; then cmd_restart; fi
+      ;;
+    *)
+      echo "Usage: $(basename "$0") owner {list|add <user_id>|rm <user_id>}" >&2
+      return 2
+      ;;
+  esac
+}
+
 cmd_key() {
   local sub="${1:-list}"
   shift || true
@@ -75,7 +179,7 @@ cmd_key() {
   case "$sub" in
     list)
       if [ ! -f "$KEYS_FILE" ] || ! grep -q '^KEY_' "$KEYS_FILE" 2>/dev/null; then
-        echo "No Gemini API keys stored yet. Run: ./gwctl.sh key add default"
+        echo "No Gemini API keys stored yet. Run: $(basename "$0") key add default"
         return 0
       fi
       local active
@@ -94,7 +198,7 @@ cmd_key() {
       local name="${1:-}"
       validate_key_name "$name"
       if [ ! -f "$KEYS_FILE" ] || ! grep -q "^KEY_${name}=" "$KEYS_FILE"; then
-        echo "ERROR: key '$name' not found. Run './gwctl.sh key list'." >&2
+        echo "ERROR: key '$name' not found. Run '$(basename "$0") key list'." >&2
         return 1
       fi
       local tmp="${KEYS_FILE}.tmp.$$"
@@ -226,11 +330,14 @@ case "${1:-}" in
   restart) cmd_restart ;;
   status)  node "$CTL_MJS" status ;;
   logs)    node "$CTL_MJS" logs "${2:-40}" ;;
+  token)   cmd_token ;;
+  owner)   shift; cmd_owner "$@" ;;
+  ignore)  shift; node "$CTL_MJS" ignore "$@" ;;
   prompt)  shift; cmd_prompt "$@" ;;
   key)     shift; cmd_key "$@" ;;
   verify)  node "$REPO_DIR/test/verify.mjs" ;;
   *)
-    echo "Usage: $(basename "$0") {start|stop|restart|status|logs [N]|prompt <show|edit|set>|key <list|use|add|rm>|verify}"
+    echo "Usage: $(basename "$0") {start|stop|restart|status|logs [N]|token|owner <list|add|rm>|ignore <list|add|rm>|prompt <show|edit|set>|key <list|use|add|rm>|verify}"
     exit 2
     ;;
 esac

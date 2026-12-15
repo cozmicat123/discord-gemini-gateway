@@ -105,10 +105,16 @@ export class UserDiscordApiClient {
 
   _routeKey(method, path) {
     const base = String(path || "").split("?")[0];
-    return `${method}:${base.replace(
-      /\/messages\/\d+\/reactions\/[^/]+\/@me$/,
-      "/messages/:id/reactions/:emoji/@me"
-    )}`;
+    return `${method}:${base
+      .replace(/\/messages\/\d+\/reactions\/[^/]+\/@me$/, "/messages/:id/reactions/:emoji/@me")
+      .replace(/\/messages\/\d+$/, "/messages/:id")}`;
+  }
+
+  _pruneRouteResets(now) {
+    if (this.routeResetAt.size <= 32) return;
+    for (const [k, until] of this.routeResetAt.entries()) {
+      if (until <= now) this.routeResetAt.delete(k);
+    }
   }
 
   _headers(hasJsonBody) {
@@ -131,18 +137,19 @@ export class UserDiscordApiClient {
     let rateLimitRetries = 0;
     let lastNetErr = null;
 
-    const hasBody =
-      bodyObj !== null || upper === "POST" || upper === "PUT" || upper === "PATCH";
-    const serialized =
-      bodyObj !== null ? JSON.stringify(bodyObj) : hasBody ? "{}" : undefined;
+    const hasBody = bodyObj !== null;
+    const serialized = hasBody ? JSON.stringify(bodyObj) : undefined;
 
     const rKey = this._routeKey(upper, path);
+    this._pruneRouteResets(Date.now());
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (attempt > 0) await sleep(retryBackoffMs(attempt));
       const waitUntil = this.routeResetAt.get(rKey) || 0;
       if (waitUntil > Date.now()) {
         const waitMs = Math.min(MAX_RETRY_WAIT_MS, waitUntil - Date.now());
         if (waitMs > 0) await sleep(waitMs);
+      } else if (waitUntil > 0) {
+        this.routeResetAt.delete(rKey);
       }
       try {
         const res = await fetch(`${this.baseUrl}${path}`, {
@@ -228,6 +235,14 @@ export class UserDiscordApiClient {
     return this.request(
       "DELETE",
       `/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(emoji)}/@me`,
+      null
+    );
+  }
+
+  deleteMessage(channelId, messageId) {
+    return this.request(
+      "DELETE",
+      `/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
       null
     );
   }

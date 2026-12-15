@@ -1,6 +1,11 @@
-import { ACTION_JSON_SCHEMA } from "./schema.mjs";
+import { ACTION_JSON_SCHEMA, parseStructuredAction } from "./schema.mjs";
 
 export const DEFAULT_GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
+
+const HEAVY_PATTERN = new RegExp(
+  "\\x60{3}|stack\\s*trace|traceback|exception|compile|algorithm|architecture|explain\\s+why|compare\\s+",
+  "i"
+);
 
 export const SAFETY_SETTINGS_OFF = Object.freeze([
   { category: "HARM_CATEGORY_HARASSMENT", threshold: "OFF" },
@@ -103,9 +108,7 @@ export function isHeavyTurn(snapshot, inlineImages = []) {
   const combined = (snapshot.batchEntries || []).map((m) => m.text || "").join("\n");
   if (inlineImages.length > 0 && combined.length >= 60) return true;
   if (combined.length >= 260) return true;
-  if (/```|stack\s*trace|traceback|exception|compile|algorithm|architecture|explain\s+why|compare\s+/i.test(combined)) {
-    return true;
-  }
+  if (HEAVY_PATTERN.test(combined)) return true;
   const qMarks = (combined.match(/\?/g) || []).length;
   if (qMarks >= 2 && combined.length >= 120) return true;
   return false;
@@ -177,10 +180,18 @@ export class GeminiRouter {
     return `km:${keyName}:${model}`;
   }
 
+  _pruneCooldowns(now) {
+    for (const [b, entry] of this.cooldowns.entries()) {
+      if (!entry || entry.until <= now) this.cooldowns.delete(b);
+    }
+  }
+
   _isParked(keyName, model, now) {
     for (const b of [`key:${keyName}`, `model:${model}`, `km:${keyName}:${model}`]) {
       const entry = this.cooldowns.get(b);
-      if (entry && entry.until > now) return entry;
+      if (!entry) continue;
+      if (entry.until > now) return entry;
+      this.cooldowns.delete(b);
     }
     return null;
   }
@@ -192,15 +203,14 @@ export class GeminiRouter {
 
   getCooldownSummary() {
     const now = this.nowFn();
+    this._pruneCooldowns(now);
     const active = [];
     for (const [bucket, info] of this.cooldowns.entries()) {
-      if (info.until > now) {
-        active.push({
-          bucket,
-          kind: info.kind,
-          remaining_sec: Math.ceil((info.until - now) / 1000),
-        });
-      }
+      active.push({
+        bucket,
+        kind: info.kind,
+        remaining_sec: Math.ceil((info.until - now) / 1000),
+      });
     }
     return active;
   }
@@ -212,11 +222,12 @@ export class GeminiRouter {
     let last = { ok: false, status: 0, body: "unreachable" };
     for (const k of this.keys) {
       try {
-        const res = await this.fetchImpl(
-          `${this.apiBase}/models?pageSize=1&key=${encodeURIComponent(k.key)}`,
-          { signal: AbortSignal.timeout(Math.min(10000, this.timeoutMs)) }
-        );
+        const res = await this.fetchImpl(`${this.apiBase}/models?pageSize=1`, {
+          headers: { "x-goog-api-key": k.key },
+          signal: AbortSignal.timeout(Math.min(10000, this.timeoutMs)),
+        });
         if (res.ok) {
+          await res.body?.cancel?.().catch(() => {});
           return { ok: true, status: res.status, activeKey: k.name, keyCount: this.keys.length };
         }
         const txt = await res.text();
@@ -263,13 +274,16 @@ export class GeminiRouter {
 
         const remMs = Math.max(2000, deadlineAt - now);
         const reqTimeout = Math.min(this.timeoutMs, remMs);
-        const url = `${this.apiBase}/models/${encodeURIComponent(spec.model)}:generateContent?key=${encodeURIComponent(keyObj.key)}`;
+        const url = `${this.apiBase}/models/${encodeURIComponent(spec.model)}:generateContent`;
         const t0 = this.nowFn();
 
         try {
           const res = await this.fetchImpl(url, {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers: {
+              "content-type": "application/json",
+              "x-goog-api-key": keyObj.key,
+            },
             body: JSON.stringify(payload),
             signal: AbortSignal.timeout(reqTimeout),
           });
@@ -282,6 +296,10 @@ export class GeminiRouter {
             const finishReason = data?.candidates?.[0]?.finishReason || "UNKNOWN";
             if (!text) {
               attempts.push({ model: spec.model, key: keyObj.name, status: 200, err: `empty(${finishReason})` });
+              continue;
+            }
+            if (finishReason === "MAX_TOKENS" && !parseStructuredAction(text)) {
+              attempts.push({ model: spec.model, key: keyObj.name, status: 200, err: "truncated(MAX_TOKENS)" });
               continue;
             }
             this.keyCursor = keyIdx;

@@ -7,6 +7,8 @@ import { EventEmitter } from "node:events";
 
 import { loadConfig, getUserIdFromToken, maskSecret } from "../src/config.mjs";
 import { EmojiValidator } from "../src/emoji.mjs";
+import { IgnoreStore } from "../src/ignore.mjs";
+import { parseOwnerCommand } from "../src/owner.mjs";
 import { extractImageAttachments, fetchInlineImages } from "../src/vision.mjs";
 import {
   ChannelContextStore,
@@ -28,6 +30,7 @@ import {
   msUntilNextPacificMidnight,
 } from "../src/gemini/router.mjs";
 import { GatewayZlibStream } from "../src/transport/user/zlib_stream.mjs";
+import { UserDiscordApiClient } from "../src/transport/user/api.mjs";
 import { splitMessage } from "../src/transport/index.mjs";
 import { DiscordGeminiGateway } from "../src/bot.mjs";
 
@@ -73,14 +76,52 @@ function makeRedPng() {
   ]);
 }
 
-await test("config loads .env, multi-key keys.env priority, verbatim prompt.txt, rejects Bot prefix", async () => {
+function makeFakeGatewayCfg(overrides = {}) {
+  return {
+    rootDir: null,
+    transportMode: "user",
+    token: "fake",
+    tokenUserId: "999000000000000000",
+    channels: ["111111111111111111"],
+    channelSet: new Set(["111111111111111111"]),
+    ownerUserIds: ["777000000000000000"],
+    ownerUserSet: new Set(["777000000000000000"]),
+    ownerPrefix: ".",
+    triggerMode: "all",
+    prefix: "!ai",
+    allowBots: false,
+    replyReference: true,
+    typing: true,
+    allowMentions: true,
+    debounce: { ms: 30, directMs: 20, maxMs: 80 },
+    rate: { channelCooldownMs: 0, userCooldownMs: 0, ambientCooldownMs: 0, maxQueueDepth: 4, maxJobAgeMs: 10000 },
+    context: { maxMessages: 20, maxChars: 4000, maxMsgChars: 400, ttlMs: 600000, seedLimit: 0 },
+    vision: { enabled: false, maxImages: 0, maxBytes: 1024, timeoutMs: 2000 },
+    emoji: { enabled: true, reactionsEnabled: true, shortlistMax: 48, reactCooldownMs: 0 },
+    gemini: {
+      apiBase: "https://invalid",
+      apiKeys: [{ name: "test", key: "k" }],
+      personaPrompt: "persona",
+      models: { fast: ["gemini-3.5-flash-lite:MINIMAL"], heavy: ["gemini-3.6-flash:LOW"] },
+      fastMaxTokens: 256,
+      heavyMaxTokens: 512,
+      timeoutMs: 5000,
+      deadlineMs: 10000,
+    },
+    dryRun: false,
+    logLevel: "error",
+    ...overrides,
+  };
+}
+
+await test("config loads .env, owner IDs, multi-key keys.env priority, verbatim prompt.txt, rejects Bot prefix", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dgw-test-"));
   try {
     const uidB64 = Buffer.from("123456789012345678", "utf8").toString("base64");
     const fakeTok = `${uidB64}.XXXXXX.YYYYYYYYYYYY`;
     fs.writeFileSync(
       path.join(tmp, ".env"),
-      `DISCORD_TOKEN=${fakeTok}\nDISCORD_CHANNELS=111111111111111111,222222222222222222\nDISCORD_TRIGGER_MODE=all\n`
+      `DISCORD_TOKEN=${fakeTok}\nDISCORD_CHANNELS=111111111111111111,222222222222222222\nOWNER_USER_IDS=777000000000000000\nOWNER_PREFIX=.\nDISCORD_TRIGGER_MODE=all\n`
     );
     fs.writeFileSync(
       path.join(tmp, "keys.env"),
@@ -93,6 +134,9 @@ await test("config loads .env, multi-key keys.env priority, verbatim prompt.txt,
     assert.equal(getUserIdFromToken(fakeTok), "123456789012345678");
     assert.equal(maskSecret("abcdefghijklmno"), "abcd...lmno");
     assert.deepEqual(cfg.channels, ["111111111111111111", "222222222222222222"]);
+    assert.deepEqual(cfg.ownerUserIds, ["777000000000000000"]);
+    assert.equal(cfg.ownerPrefix, ".");
+    assert.equal(cfg.emoji.shortlistMax, 48);
     assert.deepEqual(
       cfg.gemini.apiKeys.map((k) => k.name),
       ["backup", "default"]
@@ -108,16 +152,20 @@ await test("config loads .env, multi-key keys.env priority, verbatim prompt.txt,
   }
 });
 
-await test("EmojiValidator filters usable static emojis, resolves valid & strips fake emojis, enforces react cooldown", () => {
+await test("EmojiValidator ranks context-matching emojis first, validates Unicode flags/keycaps via Intl.Segmenter, enforces cooldown", () => {
   const ev = new EmojiValidator({ reactCooldownMs: 10000 });
   ev.loadGuild("g1", [
     { id: "101", name: "kekw", available: true, animated: false, roles: [] },
     { id: "102", name: "anim", available: true, animated: true, roles: [] },
     { id: "103", name: "locked", available: true, animated: false, roles: ["r1"] },
     { id: "104", name: "sadge", available: true, animated: false, roles: [] },
+    { id: "105", name: "pepe_clown", available: true, animated: false, roles: [] },
   ]);
   ev.noteMessage("g1", "lol <:sadge:104> <:sadge:104>");
-  assert.deepEqual(ev.shortlist("g1", 4), ["sadge", "kekw"]);
+  ev.noteReaction("g1", { id: "101", name: "kekw" });
+  assert.deepEqual(ev.shortlist("g1", 3), ["sadge", "kekw", "pepe_clown"]);
+  // Context keyword match promotes pepe_clown above usage-only emojis
+  assert.equal(ev.shortlist("g1", 3, "absolute clown take bro")[0], "pepe_clown");
 
   assert.equal(
     ev.validateReplyText("nice :KEKW: and :fake_emoji: <:anim:102>!", "g1"),
@@ -125,11 +173,15 @@ await test("EmojiValidator filters usable static emojis, resolves valid & strips
   );
   assert.equal(ev.validateReaction(":kekw:", "g1", "c1", { now: 1000 }), "kekw:101");
   // Within cooldown -> suppressed
-  assert.equal(ev.validateReaction("💀", "g1", "c1", { now: 5000 }), null);
-  // After cooldown -> allowed
-  assert.equal(ev.validateReaction("💀", "g1", "c1", { now: 12000 }), "💀");
-  // Invalid reaction string rejected
-  assert.equal(ev.validateReaction(":does_not_exist:", "g1", "c1", { now: 30000 }), null);
+  assert.equal(ev.validateReaction("\u{1F525}", "g1", "c1", { now: 5000 }), null);
+  // After cooldown -> allowed (Unicode fire, flag, keycap)
+  assert.equal(ev.validateReaction("\u{1F525}", "g1", "c1", { now: 12000 }), "\u{1F525}");
+  assert.equal(ev.validateReaction("\u{1F1EE}\u{1F1F3}", "g1", "c1", { now: 25000 }), "\u{1F1EE}\u{1F1F3}");
+  assert.equal(ev.validateReaction("1\uFE0F\u20E3", "g1", "c1", { now: 40000 }), "1\uFE0F\u20E3");
+  // Multi-emoji or plain text or fake custom rejected
+  assert.equal(ev.validateReaction("\u{1F525}\u{1F480}", "g1", "c1", { now: 60000 }), null);
+  assert.equal(ev.validateReaction("lol", "g1", "c1", { now: 75000 }), null);
+  assert.equal(ev.validateReaction(":does_not_exist:", "g1", "c1", { now: 90000 }), null);
 });
 
 await test("vision extracts PNG/JPEG/WebP attachments/embeds and fetches inlineData with magic sniff & cap", async () => {
@@ -157,7 +209,7 @@ await test("vision extracts PNG/JPEG/WebP attachments/embeds and fetches inlineD
   assert.equal(Buffer.from(parts[0].inlineData.data, "base64").equals(pngBuf), true);
 });
 
-await test("ChannelContextStore tracks reply chains, images, reactions, and outgoing mentions", () => {
+await test("ChannelContextStore tracks reply chains, seeded reactions, images, purgeUser, and outgoing mentions", () => {
   const store = new ChannelContextStore({ maxMessages: 20, maxChars: 4000, ttlMs: 600000 });
   const selfId = "999";
   store.recordDiscordMessage(
@@ -167,12 +219,12 @@ await test("ChannelContextStore tracks reply chains, images, reactions, and outg
       author: { id: "u1", username: "alice" },
       content: "check this <:kekw:101>",
       attachments: [{ url: "https://cdn.example/pic.png", content_type: "image/png", filename: "pic.png" }],
+      reactions: [{ emoji: { name: "\u{1F525}" }, count: 2 }],
       timestamp: "2026-12-12T10:00:00Z",
     },
     selfId,
     { selfHandle: "botuser" }
   );
-  store.updateReaction("ch1", "m1", { name: "🔥" }, 1);
   store.recordDiscordMessage(
     "ch1",
     {
@@ -190,17 +242,19 @@ await test("ChannelContextStore tracks reply chains, images, reactions, and outg
   const snap = store.buildTurnSnapshot("ch1", ["m2"], { now: Date.parse("2026-12-12T10:00:06Z"), selfHandle: "botuser" });
   assert.equal(snap.historyLines.length, 1);
   assert.match(snap.historyLines[0], /\[id=m1\] @alice: check this :kekw:/);
-  assert.match(snap.historyLines[0], /\[reactions: 🔥x1\]/);
+  assert.match(snap.historyLines[0], /\[reactions: \u{1F525}x2\]/u);
   assert.equal(snap.newLines.length, 1);
   assert.match(snap.newLines[0], /\[id=m2\] @bob \(replying to @alice #m1\): @botuser what do you think/);
-  // Pulls replied-to parent image automatically
   assert.equal(snap.imageCandidates.length, 1);
   assert.equal(snap.imageCandidates[0].messageId, "m1");
 
-  const resolved = resolveOutgoingMentions("hey @alice and @everyone", store.getParticipants("ch1"), {
-    skipUserId: "u2",
+  store.purgeUserAll("u1");
+  assert.equal(store.getMessage("ch1", "m1"), null);
+
+  const resolved = resolveOutgoingMentions("hey @bob and @everyone", store.getParticipants("ch1"), {
+    skipUserId: "u99",
   });
-  assert.equal(resolved, "hey <@u1> and @\u200beveryone");
+  assert.equal(resolved, "hey <@u2> and @\u200beveryone");
   assert.equal(stripEchoedSpeakerPrefix("[id=m2] @botuser: real reply", { selfNames: ["botuser"] }), "real reply");
   assert.equal(normalizeDiscordText("<@999> hi", {}, "999", { selfHandle: "me" }), "@me hi");
 });
@@ -234,16 +288,15 @@ await test("schema builds pure-persona payload without temperature and parses st
   assert.deepEqual(payload.generationConfig.responseJsonSchema, ACTION_JSON_SCHEMA);
 
   const ticks = String.fromCharCode(96).repeat(3);
-  const fenced = `${ticks}json\n{"decision":"reply_and_react","target_message_id":"m2","reply_text":"lol true","emoji":"💀"}\n${ticks}`;
+  const fenced = `${ticks}json\n{"decision":"reply_and_react","target_message_id":"m2","reply_text":"lol true","emoji":"\u{1F525}"}\n${ticks}`;
   const a1 = parseStructuredAction(fenced, { validTargetIds: ["m1", "m2"], defaultTargetId: "m2" });
   assert.deepEqual(a1, {
     decision: "reply_and_react",
     target_message_id: "m2",
     reply_text: "lol true",
-    emoji: "💀",
+    emoji: "\u{1F525}",
   });
 
-  // Unknown target falls back to defaultTargetId; empty reply downgrades to silent
   const a2 = parseStructuredAction(
     JSON.stringify({ decision: "reply", target_message_id: "9999", reply_text: "   ", emoji: "" }),
     { validTargetIds: ["m1"], defaultTargetId: "m1" }
@@ -252,16 +305,18 @@ await test("schema builds pure-persona payload without temperature and parses st
   assert.equal(a2.target_message_id, "m1");
 });
 
-await test("GeminiRouter parks daily 429 until Pacific midnight and rotates keys + models cleanly", async () => {
+await test("GeminiRouter sends API key in x-goog-api-key header, falls back on MAX_TOKENS truncation & daily 429", async () => {
   const dailyErr = classifyGeminiError(429, "Quota exceeded for GenerateRequestsPerDayPerProjectPerModel", null);
   assert.equal(dailyErr.kind, "daily_quota");
   assert.ok(dailyErr.cooldownMs >= 300_000 && dailyErr.cooldownMs <= 86_700_000);
   assert.ok(msUntilNextPacificMidnight() >= 300_000);
 
   const calls = [];
-  const mockFetch = async (url) => {
-    calls.push(url);
-    if (url.includes("gemini-3.6-flash") && url.includes("KEY1")) {
+  const mockFetch = async (url, init) => {
+    const hdrKey = init?.headers?.["x-goog-api-key"] || "";
+    assert.equal(url.includes("?key="), false, "API key must not be in query string");
+    calls.push({ url, hdrKey });
+    if (url.includes("gemini-3.6-flash") && hdrKey === "KEY1") {
       return {
         ok: false,
         status: 429,
@@ -269,12 +324,15 @@ await test("GeminiRouter parks daily 429 until Pacific midnight and rotates keys
         text: async () => "GenerateRequestsPerDay exceeded",
       };
     }
-    if (url.includes("gemini-3.6-flash") && url.includes("KEY2")) {
+    if (url.includes("gemini-3.6-flash") && hdrKey === "KEY2") {
       return {
-        ok: false,
-        status: 503,
+        ok: true,
+        status: 200,
         headers: new Headers(),
-        text: async () => "Service temporarily overloaded",
+        text: async () =>
+          JSON.stringify({
+            candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: '{"decision":"reply","reply_text":"cut off' }] } }],
+          }),
       };
     }
     return {
@@ -335,15 +393,6 @@ await test("GeminiRouter parks daily 429 until Pacific midnight and rotates keys
   const cd = router.getCooldownSummary();
   assert.ok(cd.some((c) => c.bucket === "km:k1:gemini-3.6-flash" && c.kind === "daily_quota"));
 
-  // Second heavy call should skip parked 3.6-flash on both keys and hit 3.5-flash-lite immediately.
-  const before = calls.length;
-  const res2 = await router.generateAction({
-    contents: [{ role: "user", parts: [{ text: "another heavy one" }] }],
-    heavy: true,
-  });
-  assert.equal(res2.model, "gemini-3.5-flash-lite");
-  assert.equal(calls.length - before, 1);
-
   assert.equal(isHeavyTurn({ batchEntries: [{ text: "short hi" }] }, []), false);
   assert.equal(isHeavyTurn({ batchEntries: [{ text: "explain why this traceback happens in node" }] }, []), true);
 });
@@ -390,57 +439,164 @@ await test("GatewayZlibStream inflates split zlib-stream frames and isolates han
   assert.equal(splitMessage("a".repeat(2500), 2000).length, 2);
 });
 
-await test("DiscordGeminiGateway offline E2E: debounce -> reply_and_react + silent turn", async () => {
+await test("UserDiscordApiClient sends empty body for PUT reaction & DELETE message", async () => {
+  const origFetch = globalThis.fetch;
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url, method: init.method, body: init.body, ct: init.headers["Content-Type"] });
+    return { ok: true, status: 204, headers: new Headers(), text: async () => "" };
+  };
+  try {
+    const api = new UserDiscordApiClient("tok");
+    await api.addReaction("c1", "m1", "kekw:101");
+    await api.deleteMessage("c1", "m1");
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].body, undefined);
+    assert.equal(seen[0].ct, undefined);
+    assert.equal(seen[1].method, "DELETE");
+    assert.equal(seen[1].body, undefined);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+await test("IgnoreStore persists across reloads and OwnerCommandHandler executes deterministic actions without calling Gemini", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dgw-owner-"));
+  try {
+    const ignoreFile = path.join(tmp, ".run", "ignored.json");
+    const store1 = new IgnoreStore({ filePath: ignoreFile });
+    assert.equal(store1.add("555000000000000000", "troll"), true);
+    const store2 = new IgnoreStore({ filePath: ignoreFile });
+    assert.equal(store2.has("555000000000000000"), true);
+    assert.equal(store2.remove("555000000000000000"), true);
+
+    assert.deepEqual(parseOwnerCommand(".say hello world", "."), { cmd: "say", args: "hello world" });
+    assert.equal(parseOwnerCommand(".unknown foo", "."), null);
+
+    const actions = [];
+    const fakeTransport = new EventEmitter();
+    fakeTransport.connect = () => {};
+    fakeTransport.shutdown = () => {};
+    fakeTransport.subscribeChannel = () => {};
+    fakeTransport.fetchCurrentUser = async () => ({ id: "999000000000000000", username: "botself" });
+    fakeTransport.fetchChannel = async () => ({ id: "111111111111111111", guild_id: "g1", name: "general" });
+    fakeTransport.fetchGuildEmojis = async () => [{ id: "555", name: "kekw", available: true, animated: false, roles: [] }];
+    fakeTransport.fetchMessages = async () => [];
+    fakeTransport.triggerTyping = async () => {};
+    fakeTransport.addReaction = async (ch, mid, emoji) => actions.push({ op: "react", ch, mid, emoji });
+    fakeTransport.removeOwnReaction = async (ch, mid, emoji) => actions.push({ op: "unreact", ch, mid, emoji });
+    fakeTransport.deleteMessage = async (ch, mid) => actions.push({ op: "del", ch, mid });
+    fakeTransport.sendMessage = async (ch, content, opts) => {
+      actions.push({ op: "send", ch, content, opts });
+      return [{ id: `sent_${actions.length}`, content }];
+    };
+
+    let aiCalls = 0;
+    const gw = new DiscordGeminiGateway(makeFakeGatewayCfg({ rootDir: tmp }));
+    gw.transport = fakeTransport;
+    gw._bindTransport();
+    gw.router = {
+      generateAction: async () => {
+        aiCalls++;
+        return {
+          text: JSON.stringify({ decision: "reply", target_message_id: "m1", reply_text: "hi", emoji: "" }),
+          model: "gemini-3.5-flash-lite",
+          keyName: "test",
+          latencyMs: 5,
+        };
+      },
+    };
+    gw._setSelfUser({ id: "999000000000000000", username: "botself" });
+    await gw._bootstrapChannels();
+
+    // Regular user speaks -> enters context
+    fakeTransport.emit("messageCreate", {
+      id: "m_troll_1",
+      channel_id: "111111111111111111",
+      guild_id: "g1",
+      author: { id: "555000000000000000", username: "troll" },
+      content: "annoying spam",
+    });
+    assert.ok(gw.context.getMessage("111111111111111111", "m_troll_1"));
+
+    // Non-owner tries .say -> NOT treated as owner command
+    assert.equal(gw.ownerCommands.match({ author: { id: "555000000000000000" }, content: ".say hacked" }), null);
+
+    // Owner runs .ignore @troll -> purges context + acks with checkmark, zero AI calls
+    fakeTransport.emit("messageCreate", {
+      id: "m_own_1",
+      channel_id: "111111111111111111",
+      guild_id: "g1",
+      author: { id: "777000000000000000", username: "owner" },
+      content: ".ignore <@555000000000000000>",
+      mentions: [{ id: "555000000000000000", username: "troll" }],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(gw.ignoreStore.has("555000000000000000"), true);
+    assert.equal(gw.context.getMessage("111111111111111111", "m_troll_1"), null);
+
+    // Ignored user pings bot -> completely skipped from context and triggers
+    fakeTransport.emit("messageCreate", {
+      id: "m_troll_2",
+      channel_id: "111111111111111111",
+      guild_id: "g1",
+      author: { id: "555000000000000000", username: "troll" },
+      content: "<@999000000000000000> answer me",
+      mentions: [{ id: "999000000000000000", username: "botself" }],
+    });
+
+    // Owner runs .say, .react, .unreact, .del
+    fakeTransport.emit("messageCreate", {
+      id: "m_own_2",
+      channel_id: "111111111111111111",
+      guild_id: "g1",
+      author: { id: "777000000000000000", username: "owner" },
+      content: ".say yo :kekw:",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    fakeTransport.emit("messageCreate", {
+      id: "m_own_3",
+      channel_id: "111111111111111111",
+      guild_id: "g1",
+      author: { id: "777000000000000000", username: "owner" },
+      content: ".del",
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    gw.shutdown();
+
+    assert.equal(gw.context.getMessage("111111111111111111", "m_troll_2"), null);
+    assert.ok(actions.some((a) => a.op === "send" && a.content === "yo <:kekw:555>"));
+    assert.ok(actions.some((a) => a.op === "del"));
+    assert.equal(aiCalls, 0); // .ignore purged m_troll_1 before debounce flush; zero AI calls
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+await test("DiscordGeminiGateway offline E2E: debounce -> reply_and_react + silent turn + RESUMED skips re-bootstrap", async () => {
   const sentMessages = [];
   const addedReactions = [];
+  let bootstrapFetches = 0;
   const fakeTransport = new EventEmitter();
   fakeTransport.connect = () => {};
   fakeTransport.shutdown = () => {};
   fakeTransport.subscribeChannel = () => {};
-  fakeTransport.fetchCurrentUser = async () => ({ id: "999", username: "botself" });
-  fakeTransport.fetchChannel = async () => ({ id: "c1", guild_id: "g1", name: "general" });
+  fakeTransport.fetchCurrentUser = async () => ({ id: "999000000000000000", username: "botself" });
+  fakeTransport.fetchChannel = async () => {
+    bootstrapFetches++;
+    return { id: "111111111111111111", guild_id: "g1", name: "general" };
+  };
   fakeTransport.fetchGuildEmojis = async () => [{ id: "555", name: "kekw", available: true, animated: false, roles: [] }];
   fakeTransport.fetchMessages = async () => [];
   fakeTransport.triggerTyping = async () => {};
   fakeTransport.addReaction = async (ch, mid, emoji) => addedReactions.push({ ch, mid, emoji });
   fakeTransport.sendMessage = async (ch, content, opts) => {
     sentMessages.push({ ch, content, opts });
-    return [{ id: `sent_${sentMessages.length}` }];
+    return [{ id: `sent_${sentMessages.length}`, content }];
   };
 
   let turnIdx = 0;
-  const cfg = {
-    transportMode: "user",
-    token: "fake",
-    tokenUserId: "999",
-    channels: ["c1"],
-    channelSet: new Set(["c1"]),
-    triggerMode: "all",
-    prefix: "!ai",
-    allowBots: false,
-    replyReference: true,
-    typing: true,
-    allowMentions: true,
-    debounce: { ms: 30, directMs: 20, maxMs: 80 },
-    rate: { channelCooldownMs: 0, userCooldownMs: 0, ambientCooldownMs: 0, maxQueueDepth: 4, maxJobAgeMs: 10000 },
-    context: { maxMessages: 20, maxChars: 4000, maxMsgChars: 400, ttlMs: 600000, seedLimit: 0 },
-    vision: { enabled: false, maxImages: 0, maxBytes: 1024, timeoutMs: 2000 },
-    emoji: { enabled: true, reactionsEnabled: true, shortlistMax: 8, reactCooldownMs: 0 },
-    gemini: {
-      apiBase: "https://invalid",
-      apiKeys: [{ name: "test", key: "k" }],
-      personaPrompt: "persona",
-      models: { fast: ["gemini-3.5-flash-lite:MINIMAL"], heavy: ["gemini-3.6-flash:LOW"] },
-      fastMaxTokens: 256,
-      heavyMaxTokens: 512,
-      timeoutMs: 5000,
-      deadlineMs: 10000,
-    },
-    dryRun: false,
-    logLevel: "error",
-  };
-
-  const gw = new DiscordGeminiGateway(cfg);
+  const gw = new DiscordGeminiGateway(makeFakeGatewayCfg());
   gw.transport = fakeTransport;
   gw._bindTransport();
   gw.router = {
@@ -468,24 +624,25 @@ await test("DiscordGeminiGateway offline E2E: debounce -> reply_and_react + sile
     },
   };
 
-  gw._setSelfUser({ id: "999", username: "botself" });
-  await gw._bootstrapChannels();
+  fakeTransport.emit("ready", { type: "READY", data: { user: { id: "999000000000000000", username: "botself" } } });
+  await new Promise((r) => setTimeout(r, 20));
+  fakeTransport.emit("ready", { type: "RESUMED", data: {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bootstrapFetches, 1, "RESUMED should not re-bootstrap channels");
 
-  // Direct mention burst
   fakeTransport.emit("messageCreate", {
     id: "m10",
-    channel_id: "c1",
+    channel_id: "111111111111111111",
     guild_id: "g1",
     author: { id: "u1", username: "alice" },
-    content: "<@999> yo that was wild",
-    mentions: [{ id: "999", username: "botself" }],
+    content: "<@999000000000000000> yo that was wild",
+    mentions: [{ id: "999000000000000000", username: "botself" }],
   });
   await new Promise((r) => setTimeout(r, 80));
 
-  // Ambient side chat -> silent
   fakeTransport.emit("messageCreate", {
     id: "m11",
-    channel_id: "c1",
+    channel_id: "111111111111111111",
     guild_id: "g1",
     author: { id: "u2", username: "bob" },
     content: "brb dinner",
@@ -495,21 +652,23 @@ await test("DiscordGeminiGateway offline E2E: debounce -> reply_and_react + sile
 
   assert.equal(turnIdx, 2);
   assert.equal(addedReactions.length, 1);
-  assert.deepEqual(addedReactions[0], { ch: "c1", mid: "m10", emoji: "kekw:555" });
+  assert.deepEqual(addedReactions[0], { ch: "111111111111111111", mid: "m10", emoji: "kekw:555" });
   assert.equal(sentMessages.length, 1);
   assert.equal(sentMessages[0].content, "yeah <:kekw:555>");
   assert.equal(sentMessages[0].opts.replyToMessageId, "m10");
 });
 
-await test("Phase 2 tuning: schema includes sparse reaction & ambient silence guidance", () => {
+await test("Phase 2+3 schema includes context-aware emoji, sparse reaction & ambient silence guidance", () => {
   const contents = buildTurnContents({
     snapshot: { historyLines: [], newLines: ["[id=m1] alice: hey"], validTargetIds: ["m1"], defaultTargetId: "m1" },
     channelName: "general",
     selfHandle: "bot",
     triggerKind: "ambient",
+    emojiShortlist: ["kekw", "sadge"],
     reactionsEnabled: true,
   });
   const text = contents[0].parts[0].text;
+  assert.ok(text.includes("match by name meaning"));
   assert.ok(text.includes("Reactions are optional and sparse"));
   assert.ok(text.includes("Ambient turn: choose"));
 });

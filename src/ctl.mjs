@@ -3,8 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { loadConfig, maskSecret, ROOT_DIR } from "./config.mjs";
+import { loadConfig, maskSecret, ROOT_DIR, SNOWFLAKE_RE } from "./config.mjs";
 import { GeminiRouter } from "./gemini/router.mjs";
+import { IgnoreStore } from "./ignore.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUN_DIR = path.join(ROOT_DIR, ".run");
@@ -12,6 +13,7 @@ const PID_FILE = path.join(RUN_DIR, "gateway.pid");
 const LOG_FILE = path.join(RUN_DIR, "gateway.log");
 const LOG_PREV_FILE = path.join(RUN_DIR, "gateway.log.1");
 const QUOTA_FILE = path.join(RUN_DIR, "quota.json");
+const IGNORED_FILE = path.join(RUN_DIR, "ignored.json");
 const BOT_SCRIPT = path.join(__dirname, "bot.mjs");
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 
@@ -67,7 +69,7 @@ async function cmdStart() {
   }
   const cfg = loadConfig();
   if (!cfg.token) {
-    console.error("ERROR: DISCORD_TOKEN missing in .env");
+    console.error("ERROR: DISCORD_TOKEN missing in .env (run: bot token)");
     return 2;
   }
   if (cfg.channels.length === 0) {
@@ -75,7 +77,7 @@ async function cmdStart() {
     return 2;
   }
   if (cfg.gemini.apiKeys.length === 0) {
-    console.error("ERROR: No Gemini API key configured (run: ./gwctl.sh key add default)");
+    console.error("ERROR: No Gemini API key configured (run: bot key add default)");
     return 2;
   }
 
@@ -132,6 +134,7 @@ async function cmdStatus() {
   const cfg = loadConfig();
   const router = new GeminiRouter(cfg);
   const health = await router.health();
+  const ignoreStore = new IgnoreStore({ filePath: IGNORED_FILE });
   let quotaAlert = null;
   let activeCooldowns = [];
   try {
@@ -157,6 +160,9 @@ async function cmdStatus() {
         transport: cfg.transportMode,
         token: maskSecret(cfg.token),
         channels: cfg.channels.length,
+        owners: cfg.ownerUserIds.length,
+        owner_prefix: cfg.ownerPrefix,
+        ignored_users: ignoreStore.size(),
         trigger_mode: cfg.triggerMode,
         vision_enabled: cfg.vision.enabled,
         dry_run: cfg.dryRun,
@@ -185,6 +191,41 @@ async function cmdLogs(lines = 40) {
   return 0;
 }
 
+function cmdIgnore(sub = "list", id = "", label = "") {
+  const store = new IgnoreStore({ filePath: IGNORED_FILE });
+  if (sub === "list") {
+    const users = store.list();
+    if (users.length === 0) {
+      console.log("No ignored users.");
+      return 0;
+    }
+    for (const u of users) {
+      console.log(`${u.id}${u.label ? ` (${u.label})` : ""}`);
+    }
+    return 0;
+  }
+  if (sub === "add") {
+    if (!SNOWFLAKE_RE.test(String(id || "").trim())) {
+      console.error("ERROR: provide a valid numeric Discord user ID (15-22 digits).");
+      return 2;
+    }
+    store.add(id, label || null);
+    console.log(`Ignored user ${id} (applies live; total=${store.size()}).`);
+    return 0;
+  }
+  if (sub === "rm" || sub === "remove") {
+    const ok = store.remove(id);
+    if (!ok) {
+      console.error(`User ${id || "<empty>"} was not in ignore list.`);
+      return 1;
+    }
+    console.log(`Unignored user ${id} (applies live; total=${store.size()}).`);
+    return 0;
+  }
+  console.error("Usage: bot ignore {list|add <user_id> [label]|rm <user_id>}");
+  return 2;
+}
+
 const cmd = process.argv[2] || "status";
 let code = 0;
 if (cmd === "start") code = await cmdStart();
@@ -194,8 +235,9 @@ else if (cmd === "restart") {
   code = await cmdStart();
 } else if (cmd === "status") code = await cmdStatus();
 else if (cmd === "logs") code = await cmdLogs(Number.parseInt(process.argv[3] || "40", 10) || 40);
+else if (cmd === "ignore") code = cmdIgnore(process.argv[3], process.argv[4], process.argv.slice(5).join(" "));
 else {
-  console.error("Usage: node src/ctl.mjs <start|stop|restart|status|logs>");
+  console.error("Usage: node src/ctl.mjs <start|stop|restart|status|logs|ignore>");
   code = 2;
 }
 process.exit(code);

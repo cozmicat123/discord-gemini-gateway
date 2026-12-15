@@ -35,7 +35,9 @@ export function buildTurnContents({
     `Channel: ${channelName ? `#${channelName}` : "discord"} | Your handle: @${selfHandle} | Trigger: ${triggerKind}`,
   ];
   if (emojiShortlist.length > 0) {
-    headerLines.push(`Server custom emojis available: ${emojiShortlist.map((e) => `:${e}:`).join(" ")}`);
+    headerLines.push(
+      `Server custom emojis (match by name meaning; usable inline in reply_text or as reaction): ${emojiShortlist.map((e) => `:${e}:`).join(" ")}`
+    );
   }
 
   const sections = [headerLines.join("\n")];
@@ -51,11 +53,18 @@ export function buildTurnContents({
     `Valid target_message_id values: ${snapshot.validTargetIds.join(", ") || snapshot.defaultTargetId}`,
     `Respond with JSON matching the schema: decision (${allowedDecisions}), target_message_id, reply_text (empty string if not replying), emoji (single Unicode emoji or :server_emoji_name:, empty string if not reacting).`,
   ];
+  if (emojiShortlist.length > 0) {
+    footerLines.push(
+      "Emoji context: when a server :emoji_name: or Unicode emoji naturally matches the tone or topic of the message, you may include it inline in reply_text or as a reaction—match the meaning of its name and avoid repeating the same emoji."
+    );
+  }
   if (reactionsEnabled) {
-    footerLines.push("Reactions are optional and sparse: use decision \"reply\" with emoji \"\" for ordinary replies; only use \"react\" or \"reply_and_react\" when an emoji genuinely fits the message (never pick a random server emoji).");
+    footerLines.push(
+      'Reactions are optional and sparse: use decision "reply" with emoji "" for ordinary replies; only use "react" or "reply_and_react" when an emoji genuinely fits the message (never pick a random server emoji).'
+    );
   }
   if (triggerKind === "ambient") {
-    footerLines.push("Ambient turn: choose \"silent\" unless jumping in genuinely fits the conversation.");
+    footerLines.push('Ambient turn: choose "silent" unless jumping in genuinely fits the conversation.');
   }
   const footer = footerLines.join("\n");
   sections.push(footer);

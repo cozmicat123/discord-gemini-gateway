@@ -208,6 +208,25 @@ export class ChannelContextStore {
     return this.byId.get(channelId)?.get(messageId) || null;
   }
 
+  getLatestMessage(channelId, { excludeId = null } = {}) {
+    const arr = this.channels.get(channelId);
+    if (!arr || arr.length === 0) return null;
+    for (let i = arr.length - 1; i >= 0; i--) {
+      if (excludeId && arr[i].id === excludeId) continue;
+      return arr[i];
+    }
+    return null;
+  }
+
+  getLatestOwnMessage(channelId) {
+    const arr = this.channels.get(channelId);
+    if (!arr || arr.length === 0) return null;
+    for (let i = arr.length - 1; i >= 0; i--) {
+      if (arr[i].role === "assistant" && arr[i].id) return arr[i];
+    }
+    return null;
+  }
+
   rememberUser(channelId, userObj, memberObj = null, selfUserId = null) {
     const id = userObj?.id;
     if (!id || (selfUserId && id === selfUserId)) return;
@@ -260,6 +279,29 @@ export class ChannelContextStore {
     return [u.handle, u.username, u.nick, u.globalName].filter(isRealName);
   }
 
+  purgeUser(channelId, userId) {
+    if (!channelId || !userId) return;
+    const uid = String(userId);
+    const arr = this.channels.get(channelId);
+    const idMap = this.byId.get(channelId);
+    if (arr) {
+      for (let i = arr.length - 1; i >= 0; i--) {
+        if (arr[i].authorId === uid) {
+          const [removed] = arr.splice(i, 1);
+          if (removed?.id) idMap?.delete(removed.id);
+        }
+      }
+    }
+    this.participants.get(channelId)?.delete(uid);
+  }
+
+  purgeUserAll(userId) {
+    if (!userId) return;
+    for (const channelId of this.channels.keys()) {
+      this.purgeUser(channelId, userId);
+    }
+  }
+
   record(
     channelId,
     {
@@ -271,6 +313,7 @@ export class ChannelContextStore {
       replyToId = null,
       addressedToSelf = false,
       images = [],
+      reactions = null,
       ts = null,
     }
   ) {
@@ -287,6 +330,9 @@ export class ChannelContextStore {
       if (replyToId && !existing.replyToId) existing.replyToId = replyToId;
       if (addressedToSelf) existing.addressedToSelf = true;
       if (images?.length) existing.images = images;
+      if (reactions && Object.keys(reactions).length > 0) {
+        existing.reactions = { ...existing.reactions, ...reactions };
+      }
       return;
     }
 
@@ -299,7 +345,7 @@ export class ChannelContextStore {
       replyToId: replyToId || null,
       addressedToSelf: Boolean(addressedToSelf),
       images: Array.isArray(images) ? images : [],
-      reactions: {},
+      reactions: reactions && typeof reactions === "object" ? { ...reactions } : {},
       ts: stamp,
     };
 
@@ -320,13 +366,20 @@ export class ChannelContextStore {
     }
   }
 
-  recordDiscordMessage(channelId, msg, selfUserId, { maxMsgChars = 800, selfHandle = null } = {}) {
+  recordDiscordMessage(
+    channelId,
+    msg,
+    selfUserId,
+    { maxMsgChars = 800, selfHandle = null, isIgnoredUser = null } = {}
+  ) {
     if (!msg?.id) return null;
+    if (isIgnoredUser && msg.author?.id && isIgnoredUser(msg.author.id)) return null;
     this.rememberMessageUsers(channelId, msg, selfUserId);
 
-    // Record referenced_message if unseen so reply chains resolve cleanly.
+    // Record referenced_message if unseen (and not from an ignored user) so reply chains resolve cleanly.
     const ref = msg.referenced_message;
-    if (ref?.id && !this.byId.get(channelId)?.has(ref.id)) {
+    const refIgnored = Boolean(isIgnoredUser && ref?.author?.id && isIgnoredUser(ref.author.id));
+    if (ref?.id && !refIgnored && !this.byId.get(channelId)?.has(ref.id)) {
       const refIsSelf = Boolean(selfUserId && ref.author?.id === selfUserId);
       const refText = normalizeDiscordText(ref.content, ref, selfUserId, {
         participants: this.getParticipants(channelId),
@@ -365,6 +418,16 @@ export class ChannelContextStore {
           (replyToId && this.byId.get(channelId)?.get(replyToId)?.role === "assistant"))
     );
 
+    const seededReactions = {};
+    if (Array.isArray(msg.reactions)) {
+      for (const r of msg.reactions) {
+        if (!r?.emoji?.name) continue;
+        const label = r.emoji.id ? `:${r.emoji.name}:` : r.emoji.name;
+        const count = Number.isFinite(r.count) && r.count > 0 ? r.count : 1;
+        seededReactions[label] = count;
+      }
+    }
+
     this.record(channelId, {
       id: msg.id,
       role: isSelf ? "assistant" : "user",
@@ -374,6 +437,7 @@ export class ChannelContextStore {
       replyToId,
       addressedToSelf: !isSelf && (mentionedSelf || repliedToSelf),
       images,
+      reactions: seededReactions,
       ts: msg.timestamp ? Date.parse(msg.timestamp) : Date.now(),
     });
     return this.getMessage(channelId, msg.id);

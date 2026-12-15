@@ -85,9 +85,15 @@ export async function fetchInlineImages(
     if (item.size && item.size > maxBytes) continue;
     try {
       const res = await fetchImpl(item.url, { signal: AbortSignal.timeout(timeoutMs) });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {});
+        continue;
+      }
       const lenHeader = Number.parseInt(res.headers.get("content-length") || "", 10);
-      if (Number.isFinite(lenHeader) && lenHeader > maxBytes) continue;
+      if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
+        await res.body?.cancel?.().catch(() => {});
+        continue;
+      }
       const arrBuf = await res.arrayBuffer();
       const buf = Buffer.from(arrBuf);
       if (buf.length === 0 || buf.length > maxBytes) continue;

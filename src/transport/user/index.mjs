@@ -63,6 +63,14 @@ export class UserDiscordTransport extends EventEmitter {
     return this.api.addReaction(channelId, messageId, emoji);
   }
 
+  removeOwnReaction(channelId, messageId, emoji) {
+    return this.api.removeOwnReaction(channelId, messageId, emoji);
+  }
+
+  deleteMessage(channelId, messageId) {
+    return this.api.deleteMessage(channelId, messageId);
+  }
+
   sendMessage(channelId, content, opts = {}) {
     return this.api.sendMessage(channelId, content, opts);
   }
