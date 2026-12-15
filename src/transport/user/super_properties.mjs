@@ -18,7 +18,7 @@ function getprop(name, fallback) {
 const MANUFACTURER = getprop("ro.product.manufacturer", "OnePlus");
 const MODEL = getprop("ro.product.model", "CPH2573");
 const OS_RELEASE = getprop("ro.build.version.release", "17");
-const OS_SDK = Number.parseInt(getprop("ro.build.version.sdk", "37"), 10) || 37;
+const OS_SDK = String(Number.parseInt(getprop("ro.build.version.sdk", "37"), 10) || 37);
 const TIMEZONE = getprop(
   "persist.sys.timezone",
   Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"

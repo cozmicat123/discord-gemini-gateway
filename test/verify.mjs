@@ -691,6 +691,8 @@ await test("User transport matches protocol: unified SuperProperties, nonce on s
   const sp = getSuperPropertiesObject();
   const idProps = getGatewayIdentifyProperties();
   assert.equal(idProps.device, sp.device);
+  assert.equal(typeof sp.os_sdk_version, "string");
+  assert.equal(typeof idProps.os_sdk_version, "string");
   assert.equal(idProps.client_build_number, sp.client_build_number);
   assert.notEqual(sp.launch_signature, "00000000-0000-0000-0000-000000000000");
 
