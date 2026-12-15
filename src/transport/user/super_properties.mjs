@@ -25,6 +25,7 @@ const TIMEZONE = getprop(
 );
 
 const LAUNCH_ID = crypto.randomUUID();
+const LAUNCH_SIGNATURE = crypto.randomUUID();
 let heartbeatId = crypto.randomUUID();
 let lastHeartbeat = Date.now();
 
@@ -48,7 +49,7 @@ export function getSuperPropertiesObject() {
     design_id: 0,
     client_launch_id: LAUNCH_ID,
     client_heartbeat_session_id: heartbeatId,
-    launch_signature: "00000000-0000-0000-0000-000000000000",
+    launch_signature: LAUNCH_SIGNATURE,
     os_version: OS_RELEASE,
     os_sdk_version: OS_SDK,
     client_performance_cpu: 11,
@@ -62,13 +63,5 @@ export function getSuperPropertiesBase64() {
 }
 
 export function getGatewayIdentifyProperties() {
-  return {
-    os: "Android",
-    browser: "Discord Android",
-    device: "Discord Android",
-    system_locale: "en-US",
-    client_version: CLIENT_VERSION,
-    release_channel: "google-play",
-    client_build_number: CLIENT_BUILD,
-  };
+  return getSuperPropertiesObject();
 }

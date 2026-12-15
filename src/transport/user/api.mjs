@@ -5,6 +5,15 @@ import {
 } from "./super_properties.mjs";
 
 const MAX_RETRY_WAIT_MS = 8000;
+const DISCORD_EPOCH_MS = 1420070400000n;
+let nonceSeq = 0n;
+
+export function generateNonce(nowMs = Date.now()) {
+  const ts = BigInt(Math.max(0, Math.floor(nowMs)));
+  const rel = ts > DISCORD_EPOCH_MS ? ts - DISCORD_EPOCH_MS : 0n;
+  nonceSeq = (nonceSeq + 1n) & 0x3fffffn;
+  return ((rel << 22n) | nonceSeq).toString();
+}
 const MAX_GET_ATTEMPTS = 4;
 const MAX_WRITE_CONNECT_ATTEMPTS = 3;
 const PRECONNECT_ERROR_CODES = new Set([
@@ -64,6 +73,26 @@ export class HttpError extends Error {
       if (typeof parsed?.code === "number") this.discordCode = parsed.code;
       if (typeof parsed?.message === "string") this.discordMessage = parsed.message;
     } catch {}
+  }
+
+  get isUnauthorized() {
+    return this.status === 401;
+  }
+
+  get isAccountLimited() {
+    return this.status === 403 && this.discordCode === 340013;
+  }
+
+  get isVerificationRequired() {
+    return this.status === 403 && this.discordCode === 40002;
+  }
+
+  get isMissingPermissions() {
+    return this.status === 403 && (this.discordCode === 50013 || this.discordCode === 50001);
+  }
+
+  get isCaptchaRequired() {
+    return this.status === 400 && /"captcha_key"/i.test(this.body);
   }
 
   get isAutoModBlock() {
@@ -255,14 +284,13 @@ export class UserDiscordApiClient {
     const chunks = splitMessage(content, 2000);
     const sent = [];
     for (let i = 0; i < chunks.length; i++) {
-      const payload = { content: chunks[i] };
+      const payload = {
+        content: chunks[i],
+        nonce: generateNonce(),
+        flags: 0,
+      };
       if (allowedMentions !== undefined) {
         payload.allowed_mentions = allowedMentions;
-      } else {
-        payload.allowed_mentions = {
-          parse: ["users"],
-          replied_user: Boolean(i === 0 && replyToMessageId),
-        };
       }
       if (i === 0 && replyToMessageId) {
         payload.message_reference = {

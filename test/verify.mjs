@@ -30,7 +30,9 @@ import {
   msUntilNextPacificMidnight,
 } from "../src/gemini/router.mjs";
 import { GatewayZlibStream } from "../src/transport/user/zlib_stream.mjs";
-import { UserDiscordApiClient } from "../src/transport/user/api.mjs";
+import { UserDiscordApiClient, HttpError } from "../src/transport/user/api.mjs";
+import { UserDiscordGatewayClient } from "../src/transport/user/gateway.mjs";
+import { getGatewayIdentifyProperties, getSuperPropertiesObject } from "../src/transport/user/super_properties.mjs";
 import { splitMessage } from "../src/transport/index.mjs";
 import { DiscordGeminiGateway } from "../src/bot.mjs";
 
@@ -94,7 +96,19 @@ function makeFakeGatewayCfg(overrides = {}) {
     typing: true,
     allowMentions: true,
     debounce: { ms: 30, directMs: 20, maxMs: 80 },
-    rate: { channelCooldownMs: 0, userCooldownMs: 0, ambientCooldownMs: 0, maxQueueDepth: 4, maxJobAgeMs: 10000 },
+    rate: {
+      channelCooldownMs: 0,
+      userCooldownMs: 0,
+      ambientCooldownMs: 0,
+      minSendGapMs: 0,
+      maxSendsPerMin: 0,
+      maxSendsPerHour: 0,
+      limitedPauseMs: 60000,
+      autoModPauseMs: 60000,
+      autoModBurstLimit: 3,
+      maxQueueDepth: 4,
+      maxJobAgeMs: 10000,
+    },
     context: { maxMessages: 20, maxChars: 4000, maxMsgChars: 400, ttlMs: 600000, seedLimit: 0 },
     vision: { enabled: false, maxImages: 0, maxBytes: 1024, timeoutMs: 2000 },
     emoji: { enabled: true, reactionsEnabled: true, shortlistMax: 48, reactCooldownMs: 0 },
@@ -671,6 +685,162 @@ await test("Phase 2+3 schema includes context-aware emoji, sparse reaction & amb
   assert.ok(text.includes("match by name meaning"));
   assert.ok(text.includes("Reactions are optional and sparse"));
   assert.ok(text.includes("Ambient turn: choose"));
+});
+
+await test("User transport matches protocol: unified SuperProperties, nonce on sendMessage, no default allowed_mentions, no intents on user OP_IDENTIFY", async () => {
+  const sp = getSuperPropertiesObject();
+  const idProps = getGatewayIdentifyProperties();
+  assert.equal(idProps.device, sp.device);
+  assert.equal(idProps.client_build_number, sp.client_build_number);
+  assert.notEqual(sp.launch_signature, "00000000-0000-0000-0000-000000000000");
+
+  const sentFrames = [];
+  const gwClient = new UserDiscordGatewayClient("tok");
+  gwClient._startHeartbeat = () => {};
+  gwClient._send = (op, d) => sentFrames.push({ op, d });
+  gwClient._onHello({ heartbeat_interval: 45000 });
+  assert.equal(sentFrames.length, 1);
+  assert.equal(sentFrames[0].op, 2);
+  assert.equal("intents" in sentFrames[0].d, false, "user OP_IDENTIFY should omit intents");
+  assert.equal(sentFrames[0].d.properties.device, sp.device);
+
+  const origFetch = globalThis.fetch;
+  const bodies = [];
+  globalThis.fetch = async (_url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ id: "m1", content: "hi" }) };
+  };
+  try {
+    const api = new UserDiscordApiClient("tok");
+    await api.sendMessage("c1", "hello");
+    await api.sendMessage("c1", "silent ping", { allowedMentions: { parse: [], replied_user: false } });
+    assert.match(bodies[0].nonce, /^\d{15,22}$/);
+    assert.equal(bodies[0].flags, 0);
+    assert.equal("allowed_mentions" in bodies[0], false);
+    assert.deepEqual(bodies[1].allowed_mentions, { parse: [], replied_user: false });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+await test("Safeguards: 401 fail-fast, 403/340013 write pause, 200000 AutoMod burst pause, direct-trigger send cap, owner no-ack on 340013", async () => {
+  // 1. Pre-connect 401 aborts before gateway connect
+  {
+    let connected = false;
+    const gw = new DiscordGeminiGateway(makeFakeGatewayCfg());
+    gw.transport = new EventEmitter();
+    gw.transport.connect = () => { connected = true; };
+    gw.transport.shutdown = () => {};
+    gw.transport.fetchCurrentUser = async () => {
+      throw new HttpError(401, JSON.stringify({ message: "401: Unauthorized", code: 0 }));
+    };
+    await assert.rejects(() => gw.start(), /HTTP 401/);
+    assert.equal(connected, false);
+  }
+
+  // 2. 403/340013 pauses outbound writes + skips Gemini; owner command skips ❌ ack on 340013
+  {
+    let aiCalls = 0;
+    let reactCalls = 0;
+    let sendCalls = 0;
+    const fakeTransport = new EventEmitter();
+    fakeTransport.connect = () => {};
+    fakeTransport.shutdown = () => {};
+    fakeTransport.subscribeChannel = () => {};
+    fakeTransport.fetchChannel = async () => ({ id: "111111111111111111", guild_id: "g1", name: "general" });
+    fakeTransport.fetchGuildEmojis = async () => [];
+    fakeTransport.fetchMessages = async () => [];
+    fakeTransport.triggerTyping = async () => {};
+    fakeTransport.addReaction = async () => { reactCalls++; };
+    fakeTransport.sendMessage = async () => {
+      sendCalls++;
+      throw new HttpError(403, JSON.stringify({ message: "Access limited", code: 340013 }));
+    };
+
+    const gw = new DiscordGeminiGateway(makeFakeGatewayCfg());
+    gw.transport = fakeTransport;
+    gw._bindTransport();
+    gw._setSelfUser({ id: "999000000000000000", username: "botself" });
+    gw.router = {
+      generateAction: async () => {
+        aiCalls++;
+        return {
+          text: JSON.stringify({ decision: "reply", target_message_id: "m1", reply_text: "hi", emoji: "" }),
+          model: "gemini-3.5-flash-lite",
+          keyName: "test",
+          latencyMs: 5,
+        };
+      },
+    };
+    await gw._bootstrapChannels();
+
+    // First direct message hits 340013 and triggers global write pause
+    fakeTransport.emit("messageCreate", {
+      id: "m1",
+      channel_id: "111111111111111111",
+      guild_id: "g1",
+      author: { id: "u1", username: "alice" },
+      content: "<@999000000000000000> ping 1",
+      mentions: [{ id: "999000000000000000", username: "botself" }],
+    });
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(aiCalls, 1);
+    assert.equal(sendCalls, 1);
+    assert.equal(gw._isWritePaused("111111111111111111").paused, true);
+
+    // Second direct message is skipped before Gemini while paused
+    fakeTransport.emit("messageCreate", {
+      id: "m2",
+      channel_id: "111111111111111111",
+      guild_id: "g1",
+      author: { id: "u1", username: "alice" },
+      content: "<@999000000000000000> ping 2",
+      mentions: [{ id: "999000000000000000", username: "botself" }],
+    });
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(aiCalls, 1);
+
+    // Owner .say failing with 340013 does NOT fire ❌ reaction ack
+    await gw.ownerCommands.execute(
+      { id: "m_own", channel_id: "111111111111111111", guild_id: "g1", author: { id: "777000000000000000" }, content: ".say hi" },
+      { cmd: "say", args: "hi" }
+    );
+    assert.equal(reactCalls, 0);
+    gw.shutdown();
+  }
+
+  // 3. AutoMod 200000 burst pauses channel + direct-trigger rolling send cap
+  {
+    const gw = new DiscordGeminiGateway(
+      makeFakeGatewayCfg({
+        rate: {
+          channelCooldownMs: 0,
+          userCooldownMs: 0,
+          ambientCooldownMs: 0,
+          minSendGapMs: 0,
+          maxSendsPerMin: 2,
+          maxSendsPerHour: 10,
+          limitedPauseMs: 60000,
+          autoModPauseMs: 120000,
+          autoModBurstLimit: 2,
+          maxQueueDepth: 4,
+          maxJobAgeMs: 10000,
+        },
+      })
+    );
+    const amErr = new HttpError(400, JSON.stringify({ message: "Blocked", code: 200000 }));
+    gw._handleDiscordWriteError("c1", amErr, "sendMessage");
+    assert.equal(gw._isWritePaused("c1").paused, true);
+    gw._handleDiscordWriteError("c1", amErr, "sendMessage");
+    assert.ok(gw._isWritePaused("c1").remainingMs > 60000);
+
+    gw._noteOutboundSend(Date.now());
+    gw._noteOutboundSend(Date.now());
+    const budget = gw._checkSendBudget(Date.now());
+    assert.equal(budget.ok, false);
+    assert.equal(budget.reason, "max_sends_per_min");
+    gw.shutdown();
+  }
 });
 
 console.log(`ALL_OFFLINE_TESTS_PASSED (${passed})`);

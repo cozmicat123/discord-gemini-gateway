@@ -1,4 +1,5 @@
 import { SNOWFLAKE_RE } from "./config.mjs";
+import { HttpError } from "./transport/index.mjs";
 
 // Deterministic, zero-AI owner command differentiator (strictly gated to OWNER_USER_IDS).
 const MENTION_OR_ID_RE = /^(?:<@!?(\d{15,22})>|(\d{15,22}))$/;
@@ -207,8 +208,22 @@ export class OwnerCommandHandler {
         return;
       }
     } catch (err) {
-      this.gw.log.warn("Owner command failed", { channelId, cmd, err: err.message });
-      await this._ack(channelId, msg.id, false);
+      if (this.gw._handleDiscordWriteError) {
+        this.gw._handleDiscordWriteError(channelId, err, `owner.${cmd}`);
+      } else {
+        this.gw.log.warn("Owner command failed", { channelId, cmd, err: err.message });
+      }
+      const skipAck =
+        err instanceof HttpError &&
+        (err.isUnauthorized ||
+          err.isAccountLimited ||
+          err.isVerificationRequired ||
+          err.isMissingPermissions ||
+          err.isCaptchaRequired ||
+          err.isAutoModBlock);
+      if (!skipAck) {
+        await this._ack(channelId, msg.id, false);
+      }
     }
   }
 }

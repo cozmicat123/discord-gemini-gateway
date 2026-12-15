@@ -85,6 +85,27 @@ release_wakelock() {
   fi
 }
 
+is_gateway_running() {
+  if [ ! -f "$RUN_DIR/gateway.pid" ]; then
+    return 1
+  fi
+  local pid
+  pid="$(tr -d '[:space:]' < "$RUN_DIR/gateway.pid" 2>/dev/null || true)"
+  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+    rm -f "$RUN_DIR/gateway.pid"
+    release_wakelock
+    return 1
+  fi
+  if [ -r "/proc/$pid/cmdline" ]; then
+    if ! tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q "bot.mjs"; then
+      rm -f "$RUN_DIR/gateway.pid"
+      release_wakelock
+      return 1
+    fi
+  fi
+  return 0
+}
+
 cmd_start() {
   acquire_wakelock
   if ! node "$CTL_MJS" start; then
@@ -119,7 +140,7 @@ cmd_token() {
   fi
   set_env_var "DISCORD_TOKEN" "$tok"
   echo "Updated DISCORD_TOKEN ($(mask_secret "$tok"), len=${#tok}); other .env settings untouched."
-  if [ -f "$RUN_DIR/gateway.pid" ]; then
+  if is_gateway_running; then
     echo "Restarting gateway to apply new token..."
     cmd_restart
   fi
@@ -150,7 +171,7 @@ cmd_owner() {
       ')"
       set_env_var "OWNER_USER_IDS" "$updated"
       echo "Saved OWNER_USER_IDS ($updated)."
-      if [ -f "$RUN_DIR/gateway.pid" ]; then cmd_restart; fi
+      if is_gateway_running; then cmd_restart; fi
       ;;
     rm)
       local uid="${1:-}"
@@ -163,7 +184,7 @@ cmd_owner() {
       ')"
       set_env_var "OWNER_USER_IDS" "$updated"
       echo "Updated OWNER_USER_IDS (${updated:-<none>})."
-      if [ -f "$RUN_DIR/gateway.pid" ]; then cmd_restart; fi
+      if is_gateway_running; then cmd_restart; fi
       ;;
     *)
       echo "Usage: $(basename "$0") owner {list|add <user_id>|rm <user_id>}" >&2
@@ -299,8 +320,8 @@ cmd_prompt() {
       if ! command -v "$ed" >/dev/null 2>&1; then ed="vi"; fi
       "$ed" "$PROMPT_FILE"
       chmod 600 "$PROMPT_FILE"
-      echo "Updated prompt.txt ($(wc -c < "$PROMPT_FILE") bytes). Restarting if running..."
-      if [ -f "$RUN_DIR/gateway.pid" ]; then cmd_restart; fi
+      echo "Updated prompt.txt ($(wc -c < "$PROMPT_FILE") bytes)."
+      if is_gateway_running; then cmd_restart; fi
       ;;
     set)
       local text="$*"
@@ -314,8 +335,8 @@ cmd_prompt() {
       umask 077
       printf '%s\n' "$text" > "$PROMPT_FILE"
       chmod 600 "$PROMPT_FILE"
-      echo "Saved prompt.txt ($(wc -c < "$PROMPT_FILE") bytes). Restarting if running..."
-      if [ -f "$RUN_DIR/gateway.pid" ]; then cmd_restart; fi
+      echo "Saved prompt.txt ($(wc -c < "$PROMPT_FILE") bytes)."
+      if is_gateway_running; then cmd_restart; fi
       ;;
     *)
       echo "Usage: $(basename "$0") prompt {show|edit|set <text>}" >&2

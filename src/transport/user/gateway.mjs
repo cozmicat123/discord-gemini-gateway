@@ -31,11 +31,12 @@ export const DEFAULT_USER_INTENTS =
   (1 << 15); // MESSAGE_CONTENT
 
 export class UserDiscordGatewayClient extends EventEmitter {
-  constructor(token, { url = DEFAULT_URL, intents = DEFAULT_USER_INTENTS } = {}) {
+  constructor(token, { url = DEFAULT_URL, intents = DEFAULT_USER_INTENTS, sendIntents = false } = {}) {
     super();
     this.token = token;
     this.defaultUrl = url;
     this.intents = intents;
+    this.sendIntents = Boolean(sendIntents);
 
     this.shouldConnect = false;
     this.running = false;
@@ -200,17 +201,19 @@ export class UserDiscordGatewayClient extends EventEmitter {
       this._clearHelloTimer();
       const code = ev.code;
       const reason = ev.reason || "";
-      if (code === 4004 || (code >= 4010 && code <= 4014)) {
+      if (code === 4004 || (code >= 4010 && code <= 4015)) {
         this.shouldConnect = false;
         this._onDisconnected(`fatal close (${code}${reason ? `: ${reason}` : ""})`, true);
         return;
       }
+      let minBackoffMs = 0;
       if (code === 4003 || code === 4007 || code === 4009) {
         this._dropSession();
+        if (code === 4003) minBackoffMs = 4000;
       } else if (this.resumeUrl && !this.ready) {
         this.resumeFailures++;
       }
-      this._onDisconnected(`closed (${code}${reason ? `: ${reason}` : ""})`, false);
+      this._onDisconnected(`closed (${code}${reason ? `: ${reason}` : ""})`, false, minBackoffMs);
     });
 
     ws.addEventListener("error", (ev) => {
@@ -232,14 +235,14 @@ export class UserDiscordGatewayClient extends EventEmitter {
     this._onDisconnected(reason, false);
   }
 
-  _onDisconnected(reason, fatal) {
+  _onDisconnected(reason, fatal, minBackoffMs = 0) {
     this.running = false;
     this.ready = false;
     this._stopHeartbeat();
     this._clearHelloTimer();
     this.emit("disconnected", { reason, fatal });
     if (fatal || !this.shouldConnect) return;
-    const base = Math.min(MAX_BACKOFF_MS, 1000 << Math.min(this.attempt, 5));
+    const base = Math.max(minBackoffMs, Math.min(MAX_BACKOFF_MS, 1000 << Math.min(this.attempt, 5)));
     const backoff = base + Math.floor(Math.random() * 750);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = setTimeout(() => {
@@ -295,16 +298,17 @@ export class UserDiscordGatewayClient extends EventEmitter {
       return;
     }
 
-    this._send(OP_IDENTIFY, {
+    const identify = {
       token: this.token,
-      intents: this.intents,
       properties: getGatewayIdentifyProperties(),
       capabilities: CAPABILITIES,
       client_state: {
         guild_versions: {},
         api_code_version: 0,
       },
-    });
+    };
+    if (this.sendIntents) identify.intents = this.intents;
+    this._send(OP_IDENTIFY, identify);
   }
 
   _onDispatch(p, d) {

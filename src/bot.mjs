@@ -64,6 +64,11 @@ export class DiscordGeminiGateway {
     this.lastChannelActionAt = new Map();
     this.lastAmbientEvalAt = new Map();
     this.lastUserReplyAt = new Map();
+    this.sentTimestamps = [];
+    this.writePausedUntil = 0;
+    this.writePauseReason = null;
+    this.channelPausedUntil = new Map();
+    this.autoModHits = new Map();
     this.quotaFile = cfg.rootDir ? path.join(cfg.rootDir, ".run", "quota.json") : null;
     this.bootstrapped = false;
     this.stopping = false;
@@ -162,6 +167,13 @@ export class DiscordGeminiGateway {
       const me = await this.transport.fetchCurrentUser();
       this._setSelfUser(me);
     } catch (err) {
+      if (err instanceof HttpError && (err.isUnauthorized || err.isVerificationRequired)) {
+        this.log.error("Pre-connect /users/@me rejected token; aborting before gateway connect", {
+          status: err.status,
+          code: err.discordCode,
+        });
+        throw err;
+      }
       this.log.warn("Pre-connect /users/@me check failed (continuing to gateway)", { err: err.message });
     }
 
@@ -200,11 +212,118 @@ export class DiscordGeminiGateway {
   }
 
   _pruneRateMaps(now) {
-    if (this.lastUserReplyAt.size <= 128) return;
-    const cutoff = now - Math.max(this.cfg.rate.userCooldownMs * 4, 60_000);
-    for (const [k, ts] of this.lastUserReplyAt.entries()) {
-      if (ts < cutoff) this.lastUserReplyAt.delete(k);
+    const hourAgo = now - 3_600_000;
+    while (this.sentTimestamps.length > 0 && this.sentTimestamps[0] < hourAgo) {
+      this.sentTimestamps.shift();
     }
+    if (this.lastUserReplyAt.size > 128) {
+      const cutoff = now - Math.max(this.cfg.rate.userCooldownMs * 4, 60_000);
+      for (const [k, ts] of this.lastUserReplyAt.entries()) {
+        if (ts < cutoff) this.lastUserReplyAt.delete(k);
+      }
+    }
+  }
+
+  _isWritePaused(channelId, now = Date.now()) {
+    if (this.writePausedUntil > now) {
+      return { paused: true, reason: this.writePauseReason || "limited", remainingMs: this.writePausedUntil - now };
+    }
+    const chUntil = this.channelPausedUntil.get(channelId) || 0;
+    if (chUntil > now) {
+      return { paused: true, reason: "channel_paused", remainingMs: chUntil - now };
+    }
+    return { paused: false, reason: null, remainingMs: 0 };
+  }
+
+  _checkSendBudget(now = Date.now()) {
+    this._pruneRateMaps(now);
+    const maxPerMin = this.cfg.rate.maxSendsPerMin || 0;
+    if (maxPerMin > 0) {
+      const minAgo = now - 60_000;
+      let count1m = 0;
+      for (let i = this.sentTimestamps.length - 1; i >= 0 && this.sentTimestamps[i] >= minAgo; i--) {
+        count1m++;
+      }
+      if (count1m >= maxPerMin) return { ok: false, reason: "max_sends_per_min", count: count1m, limit: maxPerMin };
+    }
+    const maxPerHour = this.cfg.rate.maxSendsPerHour || 0;
+    if (maxPerHour > 0 && this.sentTimestamps.length >= maxPerHour) {
+      return { ok: false, reason: "max_sends_per_hour", count: this.sentTimestamps.length, limit: maxPerHour };
+    }
+    return { ok: true };
+  }
+
+  _noteOutboundSend(now = Date.now()) {
+    this.sentTimestamps.push(now);
+    this._pruneRateMaps(now);
+  }
+
+  async _waitMinSendGap() {
+    const minGap = this.cfg.rate.minSendGapMs || 0;
+    if (minGap <= 0 || this.sentTimestamps.length === 0) return;
+    const elapsed = Date.now() - this.sentTimestamps[this.sentTimestamps.length - 1];
+    const waitMs = minGap - elapsed;
+    if (waitMs > 0) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
+
+  _handleDiscordWriteError(channelId, err, op = "sendMessage") {
+    const now = Date.now();
+    if (err instanceof HttpError) {
+      if (err.isUnauthorized || err.isVerificationRequired) {
+        this.log.error(`Fatal Discord auth/verification error on ${op}; shutting down`, {
+          channelId,
+          status: err.status,
+          code: err.discordCode,
+          err: err.message,
+        });
+        this.shutdown();
+        process.exitCode = 1;
+        return "fatal";
+      }
+      if (err.isAccountLimited || err.isCaptchaRequired) {
+        const pauseMs = this.cfg.rate.limitedPauseMs || 15 * 60 * 1000;
+        const reason = err.isAccountLimited ? "account_limited_340013" : "captcha_required";
+        this.writePausedUntil = now + pauseMs;
+        this.writePauseReason = reason;
+        this.log.error("DISCORD_WRITE_PAUSED (skipping Gemini & outbound writes during cooldown)", {
+          channelId,
+          op,
+          reason,
+          pauseSec: Math.ceil(pauseMs / 1000),
+          err: err.message,
+        });
+        return "paused";
+      }
+      if (err.isAutoModBlock) {
+        const windowMs = 10 * 60 * 1000;
+        const hits = (this.autoModHits.get(channelId) || []).filter((t) => now - t <= windowMs);
+        hits.push(now);
+        this.autoModHits.set(channelId, hits);
+        const burstLimit = this.cfg.rate.autoModBurstLimit || 3;
+        const pauseMs = hits.length >= burstLimit ? this.cfg.rate.autoModPauseMs || 10 * 60 * 1000 : 30_000;
+        this.channelPausedUntil.set(channelId, Math.max(this.channelPausedUntil.get(channelId) || 0, now + pauseMs));
+        this.log.warn(
+          hits.length >= burstLimit ? "AUTOMOD_BURST_PAUSE" : "AutoMod rejected message; cooling down channel",
+          { channelId, op, hitsIn10m: hits.length, pauseSec: Math.ceil(pauseMs / 1000), err: err.message }
+        );
+        return "automod";
+      }
+      if (err.isMissingPermissions) {
+        const pauseMs = this.cfg.rate.autoModPauseMs || 10 * 60 * 1000;
+        this.channelPausedUntil.set(channelId, Math.max(this.channelPausedUntil.get(channelId) || 0, now + pauseMs));
+        this.log.warn("Missing channel permissions; pausing channel writes", {
+          channelId,
+          op,
+          code: err.discordCode,
+          pauseSec: Math.ceil(pauseMs / 1000),
+        });
+        return "forbidden";
+      }
+    }
+    this.log.warn(`${op} failed`, { channelId, err: err?.message || String(err) });
+    return "error";
   }
 
   shutdown() {
@@ -392,6 +511,28 @@ export class DiscordGeminiGateway {
       this.lastAmbientEvalAt.set(channelId, now);
     }
 
+    const pauseState = this._isWritePaused(channelId, now);
+    if (pauseState.paused) {
+      this.log.debug("Turn skipped while outbound writes are paused", {
+        channelId,
+        reason: pauseState.reason,
+        remainingSec: Math.ceil(pauseState.remainingMs / 1000),
+      });
+      return;
+    }
+
+    const budget = this._checkSendBudget(now);
+    if (!budget.ok) {
+      this.log.warn("Outbound send cap reached; skipping turn", {
+        channelId,
+        trigger: hasDirect ? "direct" : "ambient",
+        reason: budget.reason,
+        count: budget.count,
+        limit: budget.limit,
+      });
+      return;
+    }
+
     const lastCh = this.lastChannelActionAt.get(channelId) || 0;
     if (!hasDirect && now - lastCh < this.cfg.rate.channelCooldownMs) return;
 
@@ -497,7 +638,8 @@ export class DiscordGeminiGateway {
             await this.transport.addReaction(channelId, action.target_message_id, reactKey);
             this.lastChannelActionAt.set(channelId, Date.now());
           } catch (err) {
-            this.log.warn("addReaction failed", { channelId, reactKey, err: err.message });
+            const kind = this._handleDiscordWriteError(channelId, err, "addReaction");
+            if (kind === "fatal" || kind === "paused") return;
           }
         }
       } else {
@@ -536,23 +678,35 @@ export class DiscordGeminiGateway {
         return;
       }
 
+      if (this._isWritePaused(channelId).paused) return;
+      await this._waitMinSendGap();
+      if (this.stopping || this._isWritePaused(channelId).paused) return;
+
       try {
         const sent = await this.transport.sendMessage(channelId, text, {
           replyToMessageId: useReplyRef ? action.target_message_id : null,
           replyToGuildId: meta.guildId,
         });
-        this.lastChannelActionAt.set(channelId, Date.now());
+        const sentAt = Date.now();
+        this._noteOutboundSend(sentAt);
+        this.lastChannelActionAt.set(channelId, sentAt);
         if (targetEntry?.authorId) {
-          this.lastUserReplyAt.set(`${channelId}:${targetEntry.authorId}`, Date.now());
+          this.lastUserReplyAt.set(`${channelId}:${targetEntry.authorId}`, sentAt);
         }
         this._recordSentChunks(channelId, sent, text, useReplyRef ? action.target_message_id : null);
       } catch (err) {
         if (err instanceof HttpError && err.isUnknownMessage && useReplyRef) {
-          const fallbackSent = await this.transport.sendMessage(channelId, text, { replyToMessageId: null });
-          this.lastChannelActionAt.set(channelId, Date.now());
-          this._recordSentChunks(channelId, fallbackSent, text, null);
+          try {
+            const fallbackSent = await this.transport.sendMessage(channelId, text, { replyToMessageId: null });
+            const sentAt = Date.now();
+            this._noteOutboundSend(sentAt);
+            this.lastChannelActionAt.set(channelId, sentAt);
+            this._recordSentChunks(channelId, fallbackSent, text, null);
+          } catch (fallbackErr) {
+            this._handleDiscordWriteError(channelId, fallbackErr, "sendMessage(fallback)");
+          }
         } else {
-          this.log.warn("sendMessage failed", { channelId, err: err.message });
+          this._handleDiscordWriteError(channelId, err, "sendMessage");
         }
       }
     }
